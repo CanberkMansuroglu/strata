@@ -1,0 +1,524 @@
+//! M1 penceresi: 640×360 render target, çoklu-chunk dünya, kamera, dirty upload.
+
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::{visibility::RenderLayers, RenderTarget, ScalingMode},
+    diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
+    image::ImageSampler,
+    prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
+    window::{PrimaryWindow, WindowResolution},
+};
+use sand_core::{
+    ChunkMeta, MaterialId, PixelWorld, ACID, CHUNK_SIZE, EMPTY, OIL, SAND, SMOKE, STONE, WATER,
+    WORLD_CHUNKS_X, WORLD_CHUNKS_Y, WORLD_HEIGHT, WORLD_WIDTH,
+};
+use sand_sim::advance_timestep;
+use std::hint::black_box;
+use std::time::Instant;
+
+const VIRTUAL_WIDTH: u32 = 640;
+const VIRTUAL_HEIGHT: u32 = 360;
+const PAINT_RADIUS: i32 = 4;
+const CAMERA_SPEED: f32 = 300.0;
+
+const WORLD_LAYER: RenderLayers = RenderLayers::layer(0);
+const SCREEN_LAYER: RenderLayers = RenderLayers::layer(1);
+
+fn main() {
+    App::new()
+        .add_plugins(
+            DefaultPlugins
+                .set(ImagePlugin::default_nearest())
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "strata".into(),
+                        resolution: WindowResolution::new(1280, 720),
+                        ..default()
+                    }),
+                    ..default()
+                }),
+        )
+        .add_plugins(FrameTimeDiagnosticsPlugin::default())
+        .insert_resource(SimWorld(PixelWorld::test_scene(0x5A10)))
+        .insert_resource(SimClock { acc: 0.0 })
+        .insert_resource(SelectedMaterial(SAND))
+        .insert_resource(WorldCameraState::default())
+        .insert_resource(ChunkTextures::default())
+        .insert_resource(FramePhaseTimings::default())
+        .add_systems(Startup, setup)
+        .add_systems(
+            Update,
+            (
+                camera_move,
+                select_material,
+                tick_sim,
+                paint_input,
+                upload_dirty_chunks,
+            )
+                .chain(),
+        )
+        .add_systems(PostUpdate, update_title)
+        .run();
+}
+
+#[derive(Resource)]
+struct SimWorld(PixelWorld);
+
+#[derive(Resource)]
+struct SimClock {
+    acc: f64,
+}
+
+/// CPU faz süreleri (ms). `render/diğer` = kare süresi − sim − upload.
+#[derive(Resource, Default)]
+struct FramePhaseTimings {
+    sim_ms: f64,
+    upload_ms: f64,
+}
+
+#[derive(Resource, Clone, Copy)]
+struct SelectedMaterial(MaterialId);
+
+fn material_name(id: MaterialId) -> &'static str {
+    if id == SAND {
+        "Sand"
+    } else if id == STONE {
+        "Stone"
+    } else if id == WATER {
+        "Water"
+    } else if id == OIL {
+        "Oil"
+    } else if id == ACID {
+        "Acid"
+    } else if id == SMOKE {
+        "Smoke"
+    } else {
+        "?"
+    }
+}
+
+/// Dünya koordinatında kamera merkezi. Kesir kısım upsample ofseti.
+#[derive(Resource)]
+struct WorldCameraState {
+    position: Vec2,
+}
+
+impl Default for WorldCameraState {
+    fn default() -> Self {
+        Self {
+            position: Vec2::new(WORLD_WIDTH as f32 * 0.5, WORLD_HEIGHT as f32 * 0.35),
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+struct ChunkTextures {
+    handles: Vec<Handle<Image>>,
+    /// Chunk başına son yüklenen dirty_gen.
+    last_dirty_gen: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DirtyRect {
+    valid: bool,
+    min_x: u8,
+    min_y: u8,
+    max_x: u8,
+    max_y: u8,
+}
+
+impl From<&ChunkMeta> for DirtyRect {
+    fn from(m: &ChunkMeta) -> Self {
+        let d = m.dirty;
+        Self {
+            valid: d.valid,
+            min_x: d.min_x,
+            min_y: d.min_y,
+            max_x: d.max_x,
+            max_y: d.max_y,
+        }
+    }
+}
+
+#[derive(Component)]
+struct WorldCamera;
+
+#[derive(Component)]
+struct ScreenCamera;
+
+#[derive(Component)]
+struct VirtualCanvas;
+
+#[derive(Component)]
+struct ChunkSprite;
+
+fn setup(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut chunk_textures: ResMut<ChunkTextures>,
+) {
+    let mut handles = Vec::with_capacity(WORLD_CHUNKS_X * WORLD_CHUNKS_Y);
+    for _ in 0..(WORLD_CHUNKS_X * WORLD_CHUNKS_Y) {
+        handles.push(images.add(make_cpu_texture(CHUNK_SIZE as u32, CHUNK_SIZE as u32)));
+    }
+    chunk_textures.handles = handles;
+    chunk_textures.last_dirty_gen = vec![0; WORLD_CHUNKS_X * WORLD_CHUNKS_Y];
+
+    let canvas = make_render_target(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+    let canvas_handle = images.add(canvas);
+
+    commands.spawn((
+        Camera2d,
+        Camera {
+            order: -1,
+            clear_color: ClearColorConfig::Custom(Color::srgb(0.07, 0.08, 0.10)),
+            ..default()
+        },
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::Fixed {
+                width: VIRTUAL_WIDTH as f32,
+                height: VIRTUAL_HEIGHT as f32,
+            },
+            ..OrthographicProjection::default_2d()
+        }),
+        RenderTarget::Image(canvas_handle.clone().into()),
+        Msaa::Off,
+        WorldCamera,
+        WORLD_LAYER,
+    ));
+
+    for cy in 0..WORLD_CHUNKS_Y {
+        for cx in 0..WORLD_CHUNKS_X {
+            let idx = cy * WORLD_CHUNKS_X + cx;
+            let center_x = cx as f32 * CHUNK_SIZE as f32 + CHUNK_SIZE as f32 * 0.5;
+            let center_y = cy as f32 * CHUNK_SIZE as f32 + CHUNK_SIZE as f32 * 0.5;
+            commands.spawn((
+                Sprite::from_image(chunk_textures.handles[idx].clone()),
+                Transform::from_xyz(center_x, center_y, 0.0),
+                ChunkSprite,
+                WORLD_LAYER,
+            ));
+        }
+    }
+
+    commands.spawn((
+        Camera2d,
+        Camera {
+            order: 0,
+            clear_color: ClearColorConfig::Custom(Color::srgb(0.02, 0.02, 0.025)),
+            ..default()
+        },
+        Projection::Orthographic(OrthographicProjection {
+            ..OrthographicProjection::default_2d()
+        }),
+        Msaa::Off,
+        ScreenCamera,
+        SCREEN_LAYER,
+    ));
+
+    commands.spawn((
+        Sprite::from_image(canvas_handle),
+        VirtualCanvas,
+        SCREEN_LAYER,
+    ));
+}
+
+fn make_cpu_texture(width: u32, height: u32) -> Image {
+    let mut image = Image::new_fill(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[0, 0, 0, 0],
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    image.sampler = ImageSampler::nearest();
+    image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+    image
+}
+
+fn make_render_target(width: u32, height: u32) -> Image {
+    let mut image = Image::new_target_texture(width, height, TextureFormat::Rgba8UnormSrgb, None);
+    image.sampler = ImageSampler::nearest();
+    image
+}
+
+fn camera_int_pos(cam: &WorldCameraState) -> Vec2 {
+    Vec2::new(cam.position.x.floor(), cam.position.y.floor())
+}
+
+fn camera_frac(cam: &WorldCameraState) -> Vec2 {
+    Vec2::new(
+        cam.position.x - cam.position.x.floor(),
+        cam.position.y - cam.position.y.floor(),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn camera_move(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut cam: ResMut<WorldCameraState>,
+    mut transforms: ParamSet<(
+        Single<&mut Transform, With<WorldCamera>>,
+        Single<&mut Transform, With<VirtualCanvas>>,
+    )>,
+    window: Single<&Window, With<PrimaryWindow>>,
+) {
+    let mut delta = Vec2::ZERO;
+    if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+        delta.y += 1.0;
+    }
+    if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+        delta.y -= 1.0;
+    }
+    if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
+        delta.x -= 1.0;
+    }
+    if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
+        delta.x += 1.0;
+    }
+    if delta != Vec2::ZERO {
+        delta = delta.normalize() * CAMERA_SPEED * time.delta_secs();
+        cam.position += delta;
+    }
+
+    let half_w = VIRTUAL_WIDTH as f32 * 0.5;
+    let half_h = VIRTUAL_HEIGHT as f32 * 0.5;
+    cam.position.x = cam.position.x.clamp(half_w, WORLD_WIDTH as f32 - half_w);
+    cam.position.y = cam.position.y.clamp(half_h, WORLD_HEIGHT as f32 - half_h);
+
+    let int_pos = camera_int_pos(&cam);
+    {
+        let mut tf = transforms.p0();
+        tf.translation.x = int_pos.x;
+        tf.translation.y = int_pos.y;
+    }
+
+    let frac = camera_frac(&cam);
+    let scale = integer_scale(window.width(), window.height());
+    {
+        let mut canvas_tf = transforms.p1();
+        canvas_tf.translation.x = -frac.x * scale;
+        canvas_tf.translation.y = -frac.y * scale;
+        // KARAR: tam sayı ölçek Projection yerine canvas Transform — Bevy B0001 önlenir.
+        canvas_tf.scale = Vec3::splat(scale);
+    }
+}
+
+fn select_material(keys: Res<ButtonInput<KeyCode>>, mut selected: ResMut<SelectedMaterial>) {
+    if keys.just_pressed(KeyCode::Digit1) {
+        selected.0 = SAND;
+    }
+    if keys.just_pressed(KeyCode::Digit2) {
+        selected.0 = STONE;
+    }
+    if keys.just_pressed(KeyCode::Digit3) {
+        selected.0 = WATER;
+    }
+    if keys.just_pressed(KeyCode::Digit4) {
+        selected.0 = OIL;
+    }
+    if keys.just_pressed(KeyCode::Digit5) {
+        selected.0 = ACID;
+    }
+    if keys.just_pressed(KeyCode::Digit6) {
+        selected.0 = SMOKE;
+    }
+}
+
+fn tick_sim(
+    time: Res<Time>,
+    mut clock: ResMut<SimClock>,
+    mut world: ResMut<SimWorld>,
+    mut timings: ResMut<FramePhaseTimings>,
+) {
+    let t0 = Instant::now();
+    advance_timestep(&mut clock.acc, time.delta_secs_f64(), &mut world.0, |_| {});
+    black_box(&world.0);
+    timings.sim_ms = t0.elapsed().as_secs_f64() * 1000.0;
+}
+
+fn paint_input(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    cam_state: Res<WorldCameraState>,
+    selected: Res<SelectedMaterial>,
+    mut world: ResMut<SimWorld>,
+) {
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let erase =
+        buttons.pressed(MouseButton::Middle) || (buttons.pressed(MouseButton::Left) && shift);
+    let paint = buttons.pressed(MouseButton::Left) && !shift;
+    let stone = buttons.pressed(MouseButton::Right);
+    if !erase && !paint && !stone {
+        return;
+    }
+
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+
+    // Ekran → 640×360 sanal tuval (letterbox + tam sayı ölçek); ScreenCamera sorgusu yok (B0001).
+    let scale = integer_scale(window.width(), window.height());
+    let canvas_w = VIRTUAL_WIDTH as f32 * scale;
+    let canvas_h = VIRTUAL_HEIGHT as f32 * scale;
+    let offset_x = (window.width() - canvas_w) * 0.5;
+    let offset_y = (window.height() - canvas_h) * 0.5;
+    let canvas_x = (cursor.x - offset_x) / scale - VIRTUAL_WIDTH as f32 * 0.5;
+    let canvas_y = VIRTUAL_HEIGHT as f32 * 0.5 - (cursor.y - offset_y) / scale;
+
+    let int_cam = camera_int_pos(&cam_state);
+    let frac = camera_frac(&cam_state);
+    let wx = (int_cam.x + canvas_x + frac.x).floor() as i32;
+    let wy = (int_cam.y + canvas_y + frac.y).floor() as i32;
+
+    let material = if erase {
+        EMPTY
+    } else if stone {
+        STONE
+    } else {
+        selected.0
+    };
+    world.0.paint_disk(wx, wy, PAINT_RADIUS, material);
+}
+
+fn visible_chunk_range(cam: &WorldCameraState) -> (usize, usize, usize, usize) {
+    let int_cam = camera_int_pos(cam);
+    let half_w = VIRTUAL_WIDTH as f32 * 0.5;
+    let half_h = VIRTUAL_HEIGHT as f32 * 0.5;
+    let min_x = (int_cam.x - half_w - CHUNK_SIZE as f32).max(0.0) as usize;
+    let max_x = (int_cam.x + half_w + CHUNK_SIZE as f32).min(WORLD_WIDTH as f32) as usize;
+    let min_y = (int_cam.y - half_h - CHUNK_SIZE as f32).max(0.0) as usize;
+    let max_y = (int_cam.y + half_h + CHUNK_SIZE as f32).min(WORLD_HEIGHT as f32) as usize;
+    let cx0 = min_x / CHUNK_SIZE;
+    let cx1 = (max_x / CHUNK_SIZE).min(WORLD_CHUNKS_X - 1);
+    let cy0 = min_y / CHUNK_SIZE;
+    let cy1 = (max_y / CHUNK_SIZE).min(WORLD_CHUNKS_Y - 1);
+    (cx0, cx1, cy0, cy1)
+}
+
+fn upload_dirty_chunks(
+    world: Res<SimWorld>,
+    cam: Res<WorldCameraState>,
+    mut chunk_textures: ResMut<ChunkTextures>,
+    mut images: ResMut<Assets<Image>>,
+    mut timings: ResMut<FramePhaseTimings>,
+) {
+    let t0 = Instant::now();
+    let (cx0, cx1, cy0, cy1) = visible_chunk_range(&cam);
+    for cy in cy0..=cy1 {
+        for cx in cx0..=cx1 {
+            let idx = cy * WORLD_CHUNKS_X + cx;
+            let meta = world.0.chunk_meta(cx, cy);
+            let dirty = DirtyRect::from(meta);
+            if !dirty.valid {
+                continue;
+            }
+            if chunk_textures.last_dirty_gen[idx] == meta.dirty_gen {
+                continue;
+            }
+            let Some(mut image) = images.get_mut(&chunk_textures.handles[idx]) else {
+                continue;
+            };
+            let Some(data) = image.data.as_mut() else {
+                continue;
+            };
+            // KARAR: yalnızca dirty rect bölgesi CPU→GPU; tam-chunk upload kalktı.
+            world.0.chunk(cx, cy).write_rgba_rect_into_chunk(
+                dirty.min_x as usize,
+                dirty.min_y as usize,
+                dirty.max_x as usize,
+                dirty.max_y as usize,
+                data,
+            );
+            chunk_textures.last_dirty_gen[idx] = meta.dirty_gen;
+        }
+    }
+    black_box(&chunk_textures.last_dirty_gen);
+    timings.upload_ms = t0.elapsed().as_secs_f64() * 1000.0;
+}
+
+fn integer_scale(width: f32, height: f32) -> f32 {
+    let sx = (width / VIRTUAL_WIDTH as f32).floor();
+    let sy = (height / VIRTUAL_HEIGHT as f32).floor();
+    sx.min(sy).max(1.0)
+}
+
+/// 60 karelik pencere ortalaması — 60 Hz sim bazı karelerde 0 ms; bütçe payı ortalama ile okunur.
+#[derive(Default)]
+struct TitleAvg {
+    sim: f64,
+    upload: f64,
+    other: f64,
+    sim_max: f64,
+    n: u32,
+    shown_sim: f64,
+    shown_upload: f64,
+    shown_other: f64,
+}
+
+fn update_title(
+    diagnostics: Res<DiagnosticsStore>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+    world: Res<SimWorld>,
+    selected: Res<SelectedMaterial>,
+    timings: Res<FramePhaseTimings>,
+    mut avg: Local<TitleAvg>,
+) {
+    let fps = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FPS)
+        .and_then(bevy::diagnostic::Diagnostic::smoothed)
+        .unwrap_or(0.0);
+    let frame_ms = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+        .and_then(bevy::diagnostic::Diagnostic::value)
+        .unwrap_or(0.0);
+    let sim = timings.sim_ms;
+    let upload = timings.upload_ms;
+    let other = (frame_ms - sim - upload).max(0.0);
+
+    avg.sim += sim;
+    avg.upload += upload;
+    avg.other += other;
+    avg.sim_max = avg.sim_max.max(sim);
+    avg.n += 1;
+    if avg.n == 60 {
+        let n = f64::from(avg.n);
+        avg.shown_sim = avg.sim / n;
+        avg.shown_upload = avg.upload / n;
+        avg.shown_other = avg.other / n;
+        eprintln!(
+            "sim: {:.2} ms (max {:.2}) | upload: {:.2} ms | render/diğer: {:.2} ms | {:.0} fps | {}/{} awake | {} cells/tick",
+            avg.shown_sim,
+            avg.sim_max,
+            avg.shown_upload,
+            avg.shown_other,
+            fps,
+            world.0.awake_chunk_count(),
+            WORLD_CHUNKS_X * WORLD_CHUNKS_Y,
+            world.0.last_cells_visited,
+        );
+        avg.sim = 0.0;
+        avg.upload = 0.0;
+        avg.other = 0.0;
+        avg.sim_max = 0.0;
+        avg.n = 0;
+    }
+
+    let sim = avg.shown_sim;
+    let upload = avg.shown_upload;
+    let other = avg.shown_other;
+    let awake = world.0.awake_chunk_count();
+    let total = WORLD_CHUNKS_X * WORLD_CHUNKS_Y;
+    let visited = world.0.last_cells_visited;
+    let mat = material_name(selected.0);
+    window.title = format!(
+        "strata — {fps:.0} fps | sim: {sim:.2} ms | upload: {upload:.2} ms | render/diğer: {other:.2} ms | {mat} | {awake}/{total} awake | {visited} cells/tick"
+    );
+}

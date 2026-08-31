@@ -1,0 +1,8 @@
+[package]
+name = "sand_body"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pixel–rigid-body bridge (M3 skeleton)"
+
+[dependencies]

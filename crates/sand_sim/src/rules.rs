@@ -1,0 +1,662 @@
+//! Margolus 2×2 fizik + reaksiyon + gaz yaşlanması.
+
+use std::collections::HashSet;
+
+use sand_core::{
+    lookup_reaction, positional_rand, Cell, PixelWorld, ACID, BORDER_WAKE_PX, CHUNK_SIZE, EMPTY,
+    MATERIALS, SMOKE_LIFETIME, WORLD_CHUNKS_X, WORLD_CHUNKS_Y,
+};
+
+/// 2×2 (Y-yukarı), dünya koordinatında:
+/// ```text
+/// A (x, y+1)   B (x+1, y+1)
+/// C (x, y)     D (x+1, y)
+/// ```
+pub(crate) fn update_block(world: &mut PixelWorld, x: i32, y: i32, seed: u64, tick: u32) {
+    world.last_cells_visited += 1;
+
+    let a = world.cell(x, y + 1);
+    let b = world.cell(x + 1, y + 1);
+    let c = world.cell(x, y);
+    let d = world.cell(x + 1, y);
+
+    if !MATERIALS.needs_sim(a.material)
+        && !MATERIALS.needs_sim(b.material)
+        && !MATERIALS.needs_sim(c.material)
+        && !MATERIALS.needs_sim(d.material)
+    {
+        return;
+    }
+
+    let mut out_a = a;
+    let mut out_b = b;
+    let mut out_c = c;
+    let mut out_d = d;
+
+    let mut a_done = a.moved();
+    let mut b_done = b.moved();
+    let mut c_done = c.moved();
+    let mut d_done = d.moved();
+
+    // --- 1. Düşme (toz + sıvı) boşluğa ---
+    if !a_done && !c_done && MATERIALS.falls_down(a.material) && c.material.is_empty() {
+        out_c = a.with_moved();
+        out_a = Cell::EMPTY;
+        a_done = true;
+        c_done = true;
+    }
+    if !b_done && !d_done && MATERIALS.falls_down(b.material) && d.material.is_empty() {
+        out_d = b.with_moved();
+        out_b = Cell::EMPTY;
+        b_done = true;
+        d_done = true;
+    }
+
+    // --- 2. Yoğunluk SWAP (ağır üstte, hafif altta; katı yerinden oynamaz) ---
+    // KARAR: sıkı `>` (eşit yoğunluk karışmaz). Olasılık yok — 1 hücre/tick zaten yumuşak.
+    try_density_swap(&mut out_a, &mut out_c, &mut a_done, &mut c_done, a, c);
+    try_density_swap(&mut out_b, &mut out_d, &mut b_done, &mut d_done, b, d);
+
+    // --- 3. Çapraz düşme (kum kuralı; sıvı da kullanır) ---
+    // KARAR (kum kuralının blok-CA çevirisi, Dilim 2'den):
+    // 1. Düşme her zaman çaprazdan önce; aynı blokta A ve B birlikte düşebilir.
+    // 2. Taş (Solid) asla yazılmaz / yer değiştirmez.
+    // 3. Çapraz: A→D (sağ-aşağı), B→C (sol-aşağı). Karşı çapraz blok dışında —
+    //    simetri için o hücreyi okuruz (yazmayız). İki çapraz da boşsa konumsal
+    //    RNG yön seçer. M2'de bu peek halo/iki-dalga ile değişecek.
+    if !a_done
+        && MATERIALS.falls_down(out_a.material)
+        && !c.material.is_empty()
+        && d.material.is_empty()
+        && out_d.material.is_empty()
+        && !d_done
+        && should_take_diagonal(world, x, y, true, seed, tick)
+    {
+        out_d = out_a.with_moved();
+        out_a = Cell::EMPTY;
+        a_done = true;
+        d_done = true;
+    }
+    if !b_done
+        && MATERIALS.falls_down(out_b.material)
+        && !d.material.is_empty()
+        && c.material.is_empty()
+        && out_c.material.is_empty()
+        && !c_done
+        && should_take_diagonal(world, x + 1, y, false, seed, tick)
+    {
+        out_c = out_b.with_moved();
+        out_b = Cell::EMPTY;
+        b_done = true;
+        c_done = true;
+    }
+
+    // --- 4. Yatay dispersion (sıvı) ---
+    // KARAR (dispersion): Margolus'ta çok-hücreli sıçrama yok. Yatay 1 hücre
+    // swap (A↔B / C↔D), fazlar ox=0/1 ile tüm komşu çiftlerini kapsar.
+    // Önce düşme+çapraz; yan kayma yalnız destekli ve çapraz hedef doluyken.
+    // Water dispersion=255 → geçerli hamle her zaman alınır (kule düzleşir;
+    // başarısız RNG uyutmaz çünkü başarısız deneme yok). Oil daha düşük.
+    // Aynı materyal↔aynı yatay swap yok (yazma yok → göl uyur).
+    // KARAR S1: yalnız yatay sıvı yazımı idle sayacını sıfırlamaz (set_cell_no_progress).
+    let before_liquid_h = (out_a, out_b, out_c, out_d);
+    try_liquid_horizontal_top(
+        world,
+        x,
+        y,
+        seed,
+        tick,
+        &mut out_a,
+        &mut out_b,
+        &mut a_done,
+        &mut b_done,
+        c,
+        d,
+    );
+    try_liquid_horizontal_bottom(
+        world,
+        x,
+        y,
+        seed,
+        tick,
+        &mut out_c,
+        &mut out_d,
+        &mut c_done,
+        &mut d_done,
+    );
+    let after_liquid_h = (out_a, out_b, out_c, out_d);
+
+    // --- 5. Gaz: ters yerçekimi, çapraz-yukarı, tavanda yanal ---
+    try_gas_rise(&mut out_a, &mut out_c, &mut a_done, &mut c_done, a, c);
+    try_gas_rise(&mut out_b, &mut out_d, &mut b_done, &mut d_done, b, d);
+    // Çapraz yukarı: C→B, D→A
+    if !c_done
+        && MATERIALS.is_gas(out_c.material)
+        && !a.material.is_empty()
+        && b.material.is_empty()
+        && out_b.material.is_empty()
+        && !b_done
+        && should_take_diagonal_up(world, x, y + 1, true, seed, tick)
+    {
+        out_b = out_c.with_moved();
+        out_c = Cell::EMPTY;
+        c_done = true;
+    }
+    if !d_done
+        && MATERIALS.is_gas(out_d.material)
+        && !b.material.is_empty()
+        && a.material.is_empty()
+        && out_a.material.is_empty()
+        && !a_done
+        && should_take_diagonal_up(world, x + 1, y + 1, false, seed, tick)
+    {
+        out_a = out_d.with_moved();
+        out_d = Cell::EMPTY;
+        d_done = true;
+    }
+    try_gas_ceiling_horizontal(
+        world,
+        x,
+        y,
+        seed,
+        tick,
+        &mut out_c,
+        &mut out_d,
+        &mut c_done,
+        &mut d_done,
+        a,
+        b,
+    );
+
+    let after_gas = (out_a, out_b, out_c, out_d);
+    let progressed = before_liquid_h != (a, b, c, d) || after_gas != after_liquid_h;
+    let write = |world: &mut PixelWorld, wx: i32, wy: i32, old: Cell, new: Cell| {
+        if new != old {
+            if progressed {
+                world.set_cell(wx, wy, new);
+            } else {
+                world.set_cell_no_progress(wx, wy, new);
+            }
+        }
+    };
+    write(world, x, y + 1, a, out_a);
+    write(world, x + 1, y + 1, b, out_b);
+    write(world, x, y, c, out_c);
+    write(world, x + 1, y, d, out_d);
+}
+
+fn try_density_swap(
+    out_top: &mut Cell,
+    out_bot: &mut Cell,
+    top_done: &mut bool,
+    bot_done: &mut bool,
+    top: Cell,
+    bot: Cell,
+) {
+    if *top_done || *bot_done {
+        return;
+    }
+    if !MATERIALS.is_displaceable(top.material) || !MATERIALS.is_displaceable(bot.material) {
+        return;
+    }
+    if MATERIALS.density(top.material) <= MATERIALS.density(bot.material) {
+        return;
+    }
+    *out_bot = top.with_moved();
+    *out_top = bot.with_moved();
+    *top_done = true;
+    *bot_done = true;
+}
+
+fn try_gas_rise(
+    out_top: &mut Cell,
+    out_bot: &mut Cell,
+    top_done: &mut bool,
+    bot_done: &mut bool,
+    top: Cell,
+    bot: Cell,
+) {
+    if *top_done || *bot_done {
+        return;
+    }
+    if !MATERIALS.is_gas(bot.material) || !top.material.is_empty() {
+        return;
+    }
+    *out_top = bot.with_moved();
+    *out_bot = Cell::EMPTY;
+    *top_done = true;
+    *bot_done = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_liquid_horizontal_top(
+    world: &PixelWorld,
+    x: i32,
+    y: i32,
+    seed: u64,
+    tick: u32,
+    out_a: &mut Cell,
+    out_b: &mut Cell,
+    a_done: &mut bool,
+    b_done: &mut bool,
+    c: Cell,
+    d: Cell,
+) {
+    let supported_a = !c.material.is_empty();
+    let supported_b = !d.material.is_empty();
+    let diag_blocked_a = !d.material.is_empty();
+    let diag_blocked_b = !c.material.is_empty();
+
+    if !*a_done
+        && !*b_done
+        && MATERIALS.is_liquid(out_a.material)
+        && out_b.material.is_empty()
+        && supported_a
+        && diag_blocked_a
+        && dispersion_hits(seed, x, y + 1, tick, MATERIALS.dispersion(out_a.material))
+        && should_take_horizontal(world, x, y + 1, true, seed, tick)
+    {
+        *out_b = out_a.with_moved();
+        *out_a = Cell::EMPTY;
+        *a_done = true;
+        *b_done = true;
+        return;
+    }
+    if !*b_done
+        && !*a_done
+        && MATERIALS.is_liquid(out_b.material)
+        && out_a.material.is_empty()
+        && supported_b
+        && diag_blocked_b
+        && dispersion_hits(
+            seed,
+            x + 1,
+            y + 1,
+            tick,
+            MATERIALS.dispersion(out_b.material),
+        )
+        && should_take_horizontal(world, x + 1, y + 1, false, seed, tick)
+    {
+        *out_a = out_b.with_moved();
+        *out_b = Cell::EMPTY;
+        *a_done = true;
+        *b_done = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_liquid_horizontal_bottom(
+    world: &PixelWorld,
+    x: i32,
+    y: i32,
+    seed: u64,
+    tick: u32,
+    out_c: &mut Cell,
+    out_d: &mut Cell,
+    c_done: &mut bool,
+    d_done: &mut bool,
+) {
+    let below_c_full = occupied_below(world, x, y);
+    let below_d_full = occupied_below(world, x + 1, y);
+
+    if !*c_done
+        && !*d_done
+        && MATERIALS.is_liquid(out_c.material)
+        && out_d.material.is_empty()
+        && below_c_full
+        && below_d_full
+        && dispersion_hits(seed, x, y, tick, MATERIALS.dispersion(out_c.material))
+        && should_take_horizontal(world, x, y, true, seed, tick)
+    {
+        *out_d = out_c.with_moved();
+        *out_c = Cell::EMPTY;
+        *c_done = true;
+        *d_done = true;
+        return;
+    }
+    if !*d_done
+        && !*c_done
+        && MATERIALS.is_liquid(out_d.material)
+        && out_c.material.is_empty()
+        && below_d_full
+        && below_c_full
+        && dispersion_hits(seed, x + 1, y, tick, MATERIALS.dispersion(out_d.material))
+        && should_take_horizontal(world, x + 1, y, false, seed, tick)
+    {
+        *out_c = out_d.with_moved();
+        *out_d = Cell::EMPTY;
+        *c_done = true;
+        *d_done = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_gas_ceiling_horizontal(
+    world: &PixelWorld,
+    x: i32,
+    y: i32,
+    seed: u64,
+    tick: u32,
+    out_c: &mut Cell,
+    out_d: &mut Cell,
+    c_done: &mut bool,
+    d_done: &mut bool,
+    a: Cell,
+    b: Cell,
+) {
+    let blocked_up_c = !a.material.is_empty();
+    let blocked_up_d = !b.material.is_empty();
+    if !*c_done
+        && !*d_done
+        && MATERIALS.is_gas(out_c.material)
+        && out_d.material.is_empty()
+        && blocked_up_c
+        && blocked_up_d
+        && dispersion_hits(seed, x, y, tick, MATERIALS.dispersion(out_c.material))
+        && should_take_horizontal(world, x, y, true, seed, tick)
+    {
+        *out_d = out_c.with_moved();
+        *out_c = Cell::EMPTY;
+        *c_done = true;
+        *d_done = true;
+        return;
+    }
+    if !*d_done
+        && !*c_done
+        && MATERIALS.is_gas(out_d.material)
+        && out_c.material.is_empty()
+        && blocked_up_d
+        && blocked_up_c
+        && dispersion_hits(seed, x + 1, y, tick, MATERIALS.dispersion(out_d.material))
+        && should_take_horizontal(world, x + 1, y, false, seed, tick)
+    {
+        *out_c = out_d.with_moved();
+        *out_d = Cell::EMPTY;
+        *c_done = true;
+        *d_done = true;
+    }
+}
+
+fn occupied_below(world: &PixelWorld, wx: i32, wy: i32) -> bool {
+    !world.material(wx, wy - 1).is_empty()
+}
+
+/// KARAR: dispersion zarı konumsal; 255 her zaman. Başarısız zar yazmaz
+/// (settled göl uyur). Water=255 olduğu için kule RNG yüzünden uyumaz.
+fn dispersion_hits(seed: u64, x: i32, y: i32, tick: u32, rate: u8) -> bool {
+    if rate == 0 {
+        return false;
+    }
+    if rate == 255 {
+        return true;
+    }
+    (positional_rand(seed, x, y, tick) >> 8) as u8 <= rate
+}
+
+fn should_take_diagonal(
+    world: &PixelWorld,
+    grain_x: i32,
+    bottom_y: i32,
+    from_a: bool,
+    seed: u64,
+    tick: u32,
+) -> bool {
+    let other_x = if from_a { grain_x - 1 } else { grain_x + 1 };
+    let other_empty =
+        PixelWorld::in_bounds(other_x, bottom_y) && world.material(other_x, bottom_y).is_empty();
+    if !other_empty {
+        return true;
+    }
+    let prefer_right = positional_rand(seed, grain_x, bottom_y + 1, tick) & 1 == 0;
+    if from_a {
+        prefer_right
+    } else {
+        !prefer_right
+    }
+}
+
+fn should_take_diagonal_up(
+    world: &PixelWorld,
+    grain_x: i32,
+    top_y: i32,
+    from_c: bool,
+    seed: u64,
+    tick: u32,
+) -> bool {
+    let other_x = if from_c { grain_x - 1 } else { grain_x + 1 };
+    let other_empty =
+        PixelWorld::in_bounds(other_x, top_y) && world.material(other_x, top_y).is_empty();
+    if !other_empty {
+        return true;
+    }
+    let prefer_right = positional_rand(seed, grain_x, top_y, tick) & 1 == 0;
+    if from_c {
+        prefer_right
+    } else {
+        !prefer_right
+    }
+}
+
+fn should_take_horizontal(
+    world: &PixelWorld,
+    cell_x: i32,
+    cell_y: i32,
+    going_right: bool,
+    seed: u64,
+    tick: u32,
+) -> bool {
+    let other_x = if going_right { cell_x - 1 } else { cell_x + 1 };
+    let other_empty =
+        PixelWorld::in_bounds(other_x, cell_y) && world.material(other_x, cell_y).is_empty();
+    if !other_empty {
+        return true;
+    }
+    let prefer_right = positional_rand(seed, cell_x, cell_y, tick.wrapping_add(0x51DE)) & 1 == 0;
+    if going_right {
+        prefer_right
+    } else {
+        !prefer_right
+    }
+}
+
+const REACT_DIRS: [(i32, i32); 4] = [(0, 1), (1, 0), (0, -1), (-1, 0)];
+
+/// KARAR (reaksiyon): faz başına değil, tick başına bir geçiş. Asit hücreden
+/// N,E,S,W — ilk isabet. Bekleyen temas (`lookup` Some) yazmasız uyanık tutar:
+/// düşük asit-taş zarı 4 tick'te uyumayı engeller; su gölü RNG'si uyutmayı
+/// bozmaz (su 255, başarısız yatay deneme zaten yok).
+///
+/// KARAR S1: uyanık chunk, uyuyan komşunun sınır asidini de tarar (dikiş kimyası
+/// sahip uyuyor diye donmasın). Aynı asit iki komşudan görülürse tick'te bir kez.
+pub(crate) fn apply_reactions(world: &mut PixelWorld) {
+    let seed = world.seed;
+    let tick = world.tick;
+    let mut reacted = HashSet::new();
+    for cy in 0..WORLD_CHUNKS_Y {
+        for cx in 0..WORLD_CHUNKS_X {
+            let meta = world.chunk_meta(cx, cy);
+            if !meta.awake || !meta.dirty.valid {
+                continue;
+            }
+            let mut acids = Vec::new();
+            if meta.liquid_cells > 0 {
+                let rect = meta.dirty.block_aligned_expanded();
+                collect_acids_world(world, cx, cy, rect, &mut acids);
+            }
+            collect_sleeping_neighbor_border_acids(world, cx, cy, &mut acids);
+            for (wx, wy) in acids {
+                if world.material(wx, wy) != ACID {
+                    continue;
+                }
+                if !reacted.insert((wx, wy)) {
+                    continue;
+                }
+                react_acid_cell(world, wx, wy, seed, tick);
+            }
+        }
+    }
+}
+
+fn collect_acids_world(
+    world: &PixelWorld,
+    cx: usize,
+    cy: usize,
+    rect: sand_core::DirtyRect,
+    acids: &mut Vec<(i32, i32)>,
+) {
+    let chunk = world.chunk(cx, cy);
+    let base_x = cx * CHUNK_SIZE;
+    let base_y = cy * CHUNK_SIZE;
+    for ly in rect.min_y as usize..=rect.max_y as usize {
+        for lx in rect.min_x as usize..=rect.max_x as usize {
+            if chunk.material(lx, ly) == ACID {
+                acids.push(((base_x + lx) as i32, (base_y + ly) as i32));
+            }
+        }
+    }
+}
+
+fn collect_sleeping_neighbor_border_acids(
+    world: &PixelWorld,
+    cx: usize,
+    cy: usize,
+    acids: &mut Vec<(i32, i32)>,
+) {
+    let last = CHUNK_SIZE - 1;
+    let b = BORDER_WAKE_PX;
+    let mut consider = |ncx: usize, ncy: usize, x0: usize, x1: usize, y0: usize, y1: usize| {
+        if world.chunk_meta(ncx, ncy).awake {
+            return;
+        }
+        if world.chunk_meta(ncx, ncy).liquid_cells == 0 {
+            return;
+        }
+        let chunk = world.chunk(ncx, ncy);
+        let base_x = ncx * CHUNK_SIZE;
+        let base_y = ncy * CHUNK_SIZE;
+        for ly in y0..=y1.min(last) {
+            for lx in x0..=x1.min(last) {
+                if chunk.material(lx, ly) == ACID {
+                    acids.push(((base_x + lx) as i32, (base_y + ly) as i32));
+                }
+            }
+        }
+    };
+    if cx > 0 {
+        consider(cx - 1, cy, last + 1 - b, last, 0, last);
+    }
+    if cx + 1 < WORLD_CHUNKS_X {
+        consider(cx + 1, cy, 0, b - 1, 0, last);
+    }
+    if cy > 0 {
+        consider(cx, cy - 1, 0, last, last + 1 - b, last);
+    }
+    if cy + 1 < WORLD_CHUNKS_Y {
+        consider(cx, cy + 1, 0, last, 0, b - 1);
+    }
+    if cx > 0 && cy > 0 {
+        consider(cx - 1, cy - 1, last + 1 - b, last, last + 1 - b, last);
+    }
+    if cx + 1 < WORLD_CHUNKS_X && cy > 0 {
+        consider(cx + 1, cy - 1, 0, b - 1, last + 1 - b, last);
+    }
+    if cx > 0 && cy + 1 < WORLD_CHUNKS_Y {
+        consider(cx - 1, cy + 1, last + 1 - b, last, 0, b - 1);
+    }
+    if cx + 1 < WORLD_CHUNKS_X && cy + 1 < WORLD_CHUNKS_Y {
+        consider(cx + 1, cy + 1, 0, b - 1, 0, b - 1);
+    }
+}
+
+fn react_acid_cell(world: &mut PixelWorld, ax: i32, ay: i32, seed: u64, tick: u32) {
+    for (i, &(dx, dy)) in REACT_DIRS.iter().enumerate() {
+        let nx = ax + dx;
+        let ny = ay + dy;
+        let other = world.cell(nx, ny);
+        let Some((rule, _)) = lookup_reaction(ACID, other.material) else {
+            continue;
+        };
+        world.keep_awake_no_dirty(ax, ay);
+        let pair_salt = tick.wrapping_add(1_000_003u32.wrapping_mul(i as u32 + 1));
+        let roll = positional_rand(seed, ax, ny.wrapping_add(nx), pair_salt) as u8;
+        if roll >= rule.probability {
+            continue;
+        }
+        let mut result_acid = rule.result_acid;
+        let result_other = rule.result_other;
+        if result_acid == ACID {
+            let consume = positional_rand(seed, ax, ay, tick.wrapping_add(0x00A0_1DE5)) as u8;
+            if consume < sand_core::ACID_CONSUME_P {
+                result_acid = EMPTY;
+            }
+        }
+        world.set_cell(ax, ay, cell_from_reaction(result_acid, seed, ax, ay, tick));
+        world.set_cell(nx, ny, cell_from_reaction(result_other, seed, nx, ny, tick));
+        return;
+    }
+}
+
+fn cell_from_reaction(id: sand_core::MaterialId, seed: u64, x: i32, y: i32, tick: u32) -> Cell {
+    if id.is_empty() {
+        return Cell::EMPTY;
+    }
+    let color_var = if MATERIALS.is_gas(id) {
+        SMOKE_LIFETIME
+    } else {
+        positional_rand(seed, x, y, tick) as u8
+    };
+    Cell {
+        material: id,
+        flags: 0,
+        color_var,
+    }
+}
+
+/// KARAR (gaz lifetime): Margolus dışı tek geçiş / tick. `color_var` azalır;
+/// 0 olunca Empty. Yeni bayt yok. Dirty içindeki gazlar; yazma uyanık tutar.
+pub(crate) fn age_gases(world: &mut PixelWorld) {
+    for cy in 0..WORLD_CHUNKS_Y {
+        for cx in 0..WORLD_CHUNKS_X {
+            let meta = world.chunk_meta(cx, cy);
+            if !meta.awake || !meta.dirty.valid {
+                continue;
+            }
+            if meta.gas_cells == 0 {
+                continue;
+            }
+            let rect = meta.dirty;
+            let base_x = cx * CHUNK_SIZE;
+            let base_y = cy * CHUNK_SIZE;
+            let mut updates: Vec<(i32, i32, Cell)> = Vec::new();
+            {
+                let chunk = world.chunk(cx, cy);
+                for ly in rect.min_y as usize..=rect.max_y as usize {
+                    for lx in rect.min_x as usize..=rect.max_x as usize {
+                        let cell = chunk.cell(lx, ly);
+                        if !MATERIALS.is_gas(cell.material) {
+                            continue;
+                        }
+                        let wx = (base_x + lx) as i32;
+                        let wy = (base_y + ly) as i32;
+                        if cell.color_var <= 1 {
+                            updates.push((wx, wy, Cell::EMPTY));
+                        } else {
+                            updates.push((
+                                wx,
+                                wy,
+                                Cell {
+                                    material: cell.material,
+                                    flags: 0,
+                                    color_var: cell.color_var - 1,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            for (wx, wy, cell) in updates {
+                world.set_cell(wx, wy, cell);
+            }
+        }
+    }
+}

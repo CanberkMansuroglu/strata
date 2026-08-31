@@ -1,0 +1,9 @@
+[package]
+name = "sand_sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Block-CA (Margolus) kernel and phase scheduler"
+
+[dependencies]
+sand_core = { workspace = true }

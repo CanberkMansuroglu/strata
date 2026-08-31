@@ -1,0 +1,11 @@
+[package]
+name = "game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bevy app: render target chain, camera, input"
+
+[dependencies]
+bevy = { workspace = true }
+sand_core = { workspace = true }
+sand_sim = { workspace = true }

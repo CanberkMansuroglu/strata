@@ -1,0 +1,295 @@
+//! Tek 128×128 chunk: SoA hücre dizileri + `occupied` bitplane.
+
+use crate::material::{MaterialCategory, MaterialId, EMPTY, MATERIALS, SMOKE_LIFETIME};
+use crate::rng::positional_rand;
+
+pub const CHUNK_SIZE: usize = 128;
+pub const CHUNK_CELLS: usize = CHUNK_SIZE * CHUNK_SIZE;
+pub const WORDS_PER_ROW: usize = CHUNK_SIZE / 64;
+
+/// `flags` bit 0: bu tick taşındı (yapışkan latch).
+///
+/// KARAR S1: kare-paritesi istiflenmiş yoğunluk-swap'te kilitlenir (her tick
+/// çiftin biri "done"). Latch kalır; temizlik **yalnız** `begin_tick` (uyanık)
+/// ve uyku kapısı (`end_tick` / `force_sleep_all` / `wake_chunk` asleep→awake).
+/// Unutulacak üçüncü yol yok. 4 Margolus fazı × bit = 1 hücre/tick.
+/// Bit 1 provenance için rezerve (dünya-üretimi §7.3); yazılmaz.
+pub const FLAG_MOVED: u8 = 1 << 0;
+
+/// Bir hücrenin SoA'dan okunan kopyası.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Cell {
+    pub material: MaterialId,
+    pub flags: u8,
+    pub color_var: u8,
+}
+
+impl Cell {
+    pub const EMPTY: Self = Self {
+        material: EMPTY,
+        flags: 0,
+        color_var: 0,
+    };
+
+    #[inline]
+    pub fn moved(self) -> bool {
+        self.flags & FLAG_MOVED != 0
+    }
+
+    #[inline]
+    pub fn with_moved(mut self) -> Self {
+        self.flags |= FLAG_MOVED;
+        self
+    }
+}
+
+/// Piksel başına ~3B SoA + satır-u64 occupied (hücre başına ~4B hedefi).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Chunk {
+    materials: Vec<MaterialId>,
+    flags: Vec<u8>,
+    color_var: Vec<u8>,
+    /// Satır-major: `occupied[y * WORDS_PER_ROW + word]`, word içi bit = x % 64.
+    occupied: Vec<u64>,
+}
+
+impl Default for Chunk {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Chunk {
+    pub fn new() -> Self {
+        Self {
+            materials: vec![EMPTY; CHUNK_CELLS],
+            flags: vec![0; CHUNK_CELLS],
+            color_var: vec![0; CHUNK_CELLS],
+            occupied: vec![0; CHUNK_SIZE * WORDS_PER_ROW],
+        }
+    }
+
+    #[inline]
+    pub fn index(x: usize, y: usize) -> usize {
+        debug_assert!(x < CHUNK_SIZE && y < CHUNK_SIZE);
+        y * CHUNK_SIZE + x
+    }
+
+    #[inline]
+    pub fn in_bounds(x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && (x as usize) < CHUNK_SIZE && (y as usize) < CHUNK_SIZE
+    }
+
+    #[inline]
+    pub fn material(&self, x: usize, y: usize) -> MaterialId {
+        self.materials[Self::index(x, y)]
+    }
+
+    #[inline]
+    pub fn cell(&self, x: usize, y: usize) -> Cell {
+        let i = Self::index(x, y);
+        Cell {
+            material: self.materials[i],
+            flags: self.flags[i],
+            color_var: self.color_var[i],
+        }
+    }
+
+    #[inline]
+    pub fn set_cell(&mut self, x: usize, y: usize, mut cell: Cell) {
+        // KARAR: gaz color_var=0 "uninitialized" → tam ömür. Yaşlanma 1'e inince Empty yazılır.
+        if MATERIALS.category(cell.material) == MaterialCategory::Gas && cell.color_var == 0 {
+            cell.color_var = SMOKE_LIFETIME;
+        }
+        let i = Self::index(x, y);
+        self.materials[i] = cell.material;
+        self.flags[i] = cell.flags;
+        self.color_var[i] = cell.color_var;
+        self.write_occupied_bit(x, y, !cell.material.is_empty());
+    }
+
+    pub fn set(&mut self, x: usize, y: usize, material: MaterialId, color_var: u8) {
+        self.set_cell(
+            x,
+            y,
+            Cell {
+                material,
+                flags: 0,
+                color_var,
+            },
+        );
+    }
+
+    #[inline]
+    pub fn occupied_word(&self, y: usize, word: usize) -> u64 {
+        self.occupied[y * WORDS_PER_ROW + word]
+    }
+
+    /// Satırdaki her iki u64 de sıfırsa `true` — döngü tüm satırı atlar.
+    #[inline]
+    pub fn row_unoccupied(&self, y: usize) -> bool {
+        self.occupied_word(y, 0) == 0 && self.occupied_word(y, 1) == 0
+    }
+
+    pub fn occupied_count(&self) -> u32 {
+        self.occupied.iter().map(|w| w.count_ones()).sum()
+    }
+
+    pub fn count_material(&self, id: MaterialId) -> u32 {
+        self.materials.iter().filter(|m| **m == id).count() as u32
+    }
+
+    pub fn clear_moved_flags(&mut self) {
+        for f in &mut self.flags {
+            *f &= !FLAG_MOVED;
+        }
+    }
+
+    /// INV-A: uyuyan chunk'ta `FLAG_MOVED` taraması.
+    pub fn first_moved_cell(&self) -> Option<(usize, usize)> {
+        self.flags
+            .iter()
+            .position(|f| f & FLAG_MOVED != 0)
+            .map(|i| (i % CHUNK_SIZE, i / CHUNK_SIZE))
+    }
+
+    fn write_occupied_bit(&mut self, x: usize, y: usize, occupied: bool) {
+        let word = x / 64;
+        let bit = 1u64 << (x % 64);
+        let slot = &mut self.occupied[y * WORDS_PER_ROW + word];
+        if occupied {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+    }
+
+    /// Yarıçap `radius` diski. `radius == 0` tek hücre.
+    pub fn paint_disk(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        radius: i32,
+        material: MaterialId,
+        seed: u64,
+        frame: u32,
+    ) {
+        let r2 = radius.saturating_mul(radius);
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx * dx + dy * dy > r2 {
+                    continue;
+                }
+                let x = cx + dx;
+                let y = cy + dy;
+                if !Self::in_bounds(x, y) {
+                    continue;
+                }
+                let color_var = if material.is_empty() {
+                    0
+                } else if MATERIALS.category(material) == MaterialCategory::Gas {
+                    smoke_paint_lifetime(seed, x, y, frame)
+                } else {
+                    positional_rand(seed, x, y, frame) as u8
+                };
+                self.set(x as usize, y as usize, material, color_var);
+            }
+        }
+    }
+
+    /// GPU texture satır 0 = görüntü üstü = sim `y = CHUNK_SIZE-1` (Y-yukarı).
+    pub fn write_rgba(&self, out: &mut [u8]) {
+        debug_assert_eq!(out.len(), CHUNK_CELLS * 4);
+        self.write_rgba_rect(0, 0, CHUNK_SIZE - 1, CHUNK_SIZE - 1, out);
+    }
+
+    /// `out` satır-major, genişlik `(max_x - min_x + 1)`.
+    pub fn write_rgba_rect(
+        &self,
+        min_x: usize,
+        min_y: usize,
+        max_x: usize,
+        max_y: usize,
+        out: &mut [u8],
+    ) {
+        let w = max_x - min_x + 1;
+        let h = max_y - min_y + 1;
+        debug_assert_eq!(out.len(), w * h * 4);
+        for row in 0..h {
+            let sim_y = min_y + row;
+            for dx in 0..w {
+                let x = min_x + dx;
+                let i = Self::index(x, sim_y);
+                let px = crate::color::cell_rgba(self.materials[i], self.color_var[i]);
+                let dst = (row * w + dx) * 4;
+                out[dst..dst + 4].copy_from_slice(&px);
+            }
+        }
+    }
+
+    /// Tam chunk buffer'ına dirty rect bölgesini yazar (GPU sub-upload için).
+    pub fn write_rgba_rect_into_chunk(
+        &self,
+        min_x: usize,
+        min_y: usize,
+        max_x: usize,
+        max_y: usize,
+        chunk_buf: &mut [u8],
+    ) {
+        debug_assert_eq!(chunk_buf.len(), CHUNK_CELLS * 4);
+        for sim_y in min_y..=max_y {
+            let tex_y = CHUNK_SIZE - 1 - sim_y;
+            for x in min_x..=max_x {
+                let i = Self::index(x, sim_y);
+                let px = crate::color::cell_rgba(self.materials[i], self.color_var[i]);
+                let o = (tex_y * CHUNK_SIZE + x) * 4;
+                chunk_buf[o..o + 4].copy_from_slice(&px);
+            }
+        }
+    }
+
+    pub fn is_powder(&self, x: usize, y: usize) -> bool {
+        MATERIALS.is_powder(self.material(x, y))
+    }
+}
+
+/// KARAR: gaz ömrüne küçük konumsal jitter — aynı anda sönme yok; 0 yazılmaz (set_cell doldurur).
+pub fn smoke_paint_lifetime(seed: u64, x: i32, y: i32, frame: u32) -> u8 {
+    let jitter = (positional_rand(seed, x, y, frame) % 32) as u8;
+    SMOKE_LIFETIME.saturating_sub(jitter).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material::{SAND, STONE};
+
+    #[test]
+    fn occupied_bit_tracks_set() {
+        let mut c = Chunk::new();
+        assert!(c.row_unoccupied(10));
+        c.set(70, 10, SAND, 1);
+        assert!(!c.row_unoccupied(10));
+        assert_ne!(c.occupied_word(10, 1), 0);
+        assert_eq!(c.occupied_count(), 1);
+        c.set(70, 10, EMPTY, 0);
+        assert!(c.row_unoccupied(10));
+        assert_eq!(c.occupied_count(), 0);
+    }
+
+    #[test]
+    fn paint_disk_radius_zero_is_one_cell() {
+        let mut c = Chunk::new();
+        c.paint_disk(5, 6, 0, STONE, 1, 0);
+        assert_eq!(c.material(5, 6), STONE);
+        assert_eq!(c.occupied_count(), 1);
+    }
+
+    #[test]
+    fn paint_clips_bounds() {
+        let mut c = Chunk::new();
+        c.paint_disk(0, 0, 4, SAND, 1, 0);
+        assert!(c.occupied_count() > 0);
+        assert!(c.occupied_count() < 9 * 9);
+    }
+}

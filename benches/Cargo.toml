@@ -1,0 +1,21 @@
+[package]
+name = "benches"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sand_core = { workspace = true }
+sand_sim = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "sim_tick"
+harness = false
+
+[[bench]]
+name = "core_rng"
+harness = false

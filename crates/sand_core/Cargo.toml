@@ -1,0 +1,8 @@
+[package]
+name = "sand_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Grid, chunk, bitplane, material table, positional RNG"
+
+[dependencies]
