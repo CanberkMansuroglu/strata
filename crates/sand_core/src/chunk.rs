@@ -43,14 +43,21 @@ impl Cell {
     }
 }
 
-/// Piksel başına ~3B SoA + satır-u64 occupied (hücre başına ~4B hedefi).
+/// Piksel başına ~3B SoA + satır-u64 bitplane'ler (hücre başına ~4B hedefi).
+///
+/// KARAR S3-bitplane: `occupied` + kategori düzlemleri. Durağan dolu şerit
+/// (`occupied==MAX` ve sıvı/gaz yok) tek u64 karşılaştırmasıyla atlanır
+/// (anayasa §3). `mobile` = toz|sıvı|gaz (`needs_sim`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Chunk {
     materials: Vec<MaterialId>,
     flags: Vec<u8>,
     color_var: Vec<u8>,
-    /// Satır-major: `occupied[y * WORDS_PER_ROW + word]`, word içi bit = x % 64.
+    /// Satır-major: `plane[y * WORDS_PER_ROW + word]`, word içi bit = x % 64.
     occupied: Vec<u64>,
+    mobile: Vec<u64>,
+    liquid: Vec<u64>,
+    gas: Vec<u64>,
 }
 
 impl Default for Chunk {
@@ -66,6 +73,9 @@ impl Chunk {
             flags: vec![0; CHUNK_CELLS],
             color_var: vec![0; CHUNK_CELLS],
             occupied: vec![0; CHUNK_SIZE * WORDS_PER_ROW],
+            mobile: vec![0; CHUNK_SIZE * WORDS_PER_ROW],
+            liquid: vec![0; CHUNK_SIZE * WORDS_PER_ROW],
+            gas: vec![0; CHUNK_SIZE * WORDS_PER_ROW],
         }
     }
 
@@ -105,7 +115,11 @@ impl Chunk {
         self.materials[i] = cell.material;
         self.flags[i] = cell.flags;
         self.color_var[i] = cell.color_var;
-        self.write_occupied_bit(x, y, !cell.material.is_empty());
+        let mat = cell.material;
+        Self::write_plane_bit(&mut self.occupied, x, y, !mat.is_empty());
+        Self::write_plane_bit(&mut self.mobile, x, y, MATERIALS.needs_sim(mat));
+        Self::write_plane_bit(&mut self.liquid, x, y, MATERIALS.is_liquid(mat));
+        Self::write_plane_bit(&mut self.gas, x, y, MATERIALS.is_gas(mat));
     }
 
     pub fn set(&mut self, x: usize, y: usize, material: MaterialId, color_var: u8) {
@@ -125,10 +139,75 @@ impl Chunk {
         self.occupied[y * WORDS_PER_ROW + word]
     }
 
+    #[inline]
+    pub fn mobile_word(&self, y: usize, word: usize) -> u64 {
+        self.mobile[y * WORDS_PER_ROW + word]
+    }
+
+    #[inline]
+    pub fn liquid_word(&self, y: usize, word: usize) -> u64 {
+        self.liquid[y * WORDS_PER_ROW + word]
+    }
+
+    #[inline]
+    pub fn gas_word(&self, y: usize, word: usize) -> u64 {
+        self.gas[y * WORDS_PER_ROW + word]
+    }
+
     /// Satırdaki her iki u64 de sıfırsa `true` — döngü tüm satırı atlar.
     #[inline]
     pub fn row_unoccupied(&self, y: usize) -> bool {
         self.occupied_word(y, 0) == 0 && self.occupied_word(y, 1) == 0
+    }
+
+    #[inline]
+    pub fn row_fully_occupied(&self, y: usize) -> bool {
+        self.occupied_word(y, 0) == u64::MAX && self.occupied_word(y, 1) == u64::MAX
+    }
+
+    #[inline]
+    pub fn row_has_fluid(&self, y: usize) -> bool {
+        (self.liquid_word(y, 0)
+            | self.liquid_word(y, 1)
+            | self.gas_word(y, 0)
+            | self.gas_word(y, 1))
+            != 0
+    }
+
+    #[inline]
+    pub fn row_has_mobile(&self, y: usize) -> bool {
+        self.mobile_word(y, 0) != 0 || self.mobile_word(y, 1) != 0
+    }
+
+    /// `[min_x, max_x]` aralığında `needs_sim` hücresi var mı.
+    #[inline]
+    pub fn span_needs_sim(&self, y: usize, min_x: usize, max_x: usize) -> bool {
+        if min_x > max_x || y >= CHUNK_SIZE {
+            return false;
+        }
+        let max_x = max_x.min(CHUNK_SIZE - 1);
+        let w0 = min_x / 64;
+        let w1 = max_x / 64;
+        for w in w0..=w1 {
+            let bits = self.mobile_word(y, w);
+            let lo = if w == w0 { min_x % 64 } else { 0 };
+            let hi = if w == w1 { max_x % 64 } else { 63 };
+            let width = hi - lo + 1;
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << width) - 1) << lo
+            };
+            if bits & mask != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn bit_mobile(&self, x: usize, y: usize) -> bool {
+        self.mobile_word(y, x / 64) & (1u64 << (x % 64)) != 0
     }
 
     pub fn occupied_count(&self) -> u32 {
@@ -145,6 +224,25 @@ impl Chunk {
         }
     }
 
+    /// KARAR S3-latch-rect: uyanık chunk'ta latch yalnız tarama kutusunda.
+    pub fn clear_moved_flags_rect(
+        &mut self,
+        min_x: usize,
+        min_y: usize,
+        max_x: usize,
+        max_y: usize,
+    ) {
+        let max_x = max_x.min(CHUNK_SIZE - 1);
+        let max_y = max_y.min(CHUNK_SIZE - 1);
+        for y in min_y..=max_y {
+            let start = y * CHUNK_SIZE + min_x.min(CHUNK_SIZE - 1);
+            let end = y * CHUNK_SIZE + max_x + 1;
+            for f in &mut self.flags[start..end] {
+                *f &= !FLAG_MOVED;
+            }
+        }
+    }
+
     /// INV-A: uyuyan chunk'ta `FLAG_MOVED` taraması.
     pub fn first_moved_cell(&self) -> Option<(usize, usize)> {
         self.flags
@@ -153,11 +251,11 @@ impl Chunk {
             .map(|i| (i % CHUNK_SIZE, i / CHUNK_SIZE))
     }
 
-    fn write_occupied_bit(&mut self, x: usize, y: usize, occupied: bool) {
+    fn write_plane_bit(plane: &mut [u64], x: usize, y: usize, on: bool) {
         let word = x / 64;
         let bit = 1u64 << (x % 64);
-        let slot = &mut self.occupied[y * WORDS_PER_ROW + word];
-        if occupied {
+        let slot = &mut plane[y * WORDS_PER_ROW + word];
+        if on {
             *slot |= bit;
         } else {
             *slot &= !bit;
@@ -283,7 +381,7 @@ pub fn smoke_paint_lifetime(seed: u64, x: i32, y: i32, frame: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::material::{SAND, STONE};
+    use crate::material::{SAND, SMOKE, STONE, WATER};
 
     #[test]
     fn occupied_bit_tracks_set() {
@@ -296,6 +394,23 @@ mod tests {
         c.set(70, 10, EMPTY, 0);
         assert!(c.row_unoccupied(10));
         assert_eq!(c.occupied_count(), 0);
+    }
+
+    #[test]
+    fn category_bitplanes_track_liquid_and_gas() {
+        let mut c = Chunk::new();
+        c.set(3, 5, WATER, 0);
+        assert!(c.span_needs_sim(5, 0, 10));
+        assert!(c.row_has_fluid(5));
+        assert!(c.bit_mobile(3, 5));
+        c.set(3, 5, SMOKE, 1);
+        assert!(c.row_has_fluid(5));
+        c.set(3, 5, SAND, 0);
+        assert!(c.bit_mobile(3, 5));
+        assert!(!c.row_has_fluid(5));
+        c.set(3, 5, STONE, 0);
+        assert!(!c.bit_mobile(3, 5));
+        assert!(!c.span_needs_sim(5, 0, 10));
     }
 
     #[test]

@@ -62,15 +62,29 @@ impl DirtyRect {
         }
     }
 
+    #[inline]
+    pub fn contains(self, x: u8, y: u8) -> bool {
+        self.valid && x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
+    }
+
+    #[inline]
+    pub fn is_full(self) -> bool {
+        self.valid
+            && self.min_x == 0
+            && self.min_y == 0
+            && self.max_x == CHUNK_SIZE as u8 - 1
+            && self.max_y == CHUNK_SIZE as u8 - 1
+    }
+
     /// Margolus 2×2 blok hizası + komşu okuma payı.
     pub fn block_aligned_expanded(&self) -> Self {
         if !self.valid {
             return Self::INVALID;
         }
-        let min_x = self.min_x.saturating_sub(1) & !1;
-        let min_y = self.min_y.saturating_sub(1) & !1;
-        let max_x = (self.max_x + 2).min(CHUNK_SIZE as u8 - 1);
-        let max_y = (self.max_y + 2).min(CHUNK_SIZE as u8 - 1);
+        let min_x = self.min_x.saturating_sub(2) & !1;
+        let min_y = self.min_y.saturating_sub(2) & !1;
+        let max_x = self.max_x.saturating_add(3).min(CHUNK_SIZE as u8 - 1);
+        let max_y = self.max_y.saturating_add(3).min(CHUNK_SIZE as u8 - 1);
         Self {
             min_x,
             min_y,
@@ -111,6 +125,10 @@ pub struct PixelWorld {
     pub tick: u32,
     /// Son `step` sırasında gezilen hücre (blok) sayısı — diagnostik.
     pub last_cells_visited: u64,
+    /// Uyanık chunk indeksleri, `(cy,cx)` = artan `idx` sırası. Faz döngüsü bunu gezer.
+    ///
+    /// KARAR S3-workers: 128-meta taraması yerine worker listesi (S2 Şüphe 7).
+    awake_list: Vec<u16>,
 }
 
 impl PixelWorld {
@@ -121,6 +139,7 @@ impl PixelWorld {
             seed,
             tick: 0,
             last_cells_visited: 0,
+            awake_list: Vec::new(),
         }
     }
 
@@ -220,21 +239,33 @@ impl PixelWorld {
 
     /// Tek uyandırma kapısı (asleep→awake).
     ///
-    /// KARAR S1: her uyandırma buradan geçer. Invalid dirty ⇒ FULL (S3 küçültür).
-    /// Asleep→awake `FLAG_MOVED` temizler (force_sleep artığı / INV-A).
-    /// Zaten uyanıksa no-op (`sleep_ticks` yazmadan `end_tick`'e bırakılır).
+    /// KARAR S1: her uyandırma buradan geçer. Asleep→awake `FLAG_MOVED` temizler.
+    /// KARAR S3-wake: invalid dirty ⇒ FULL **yok**. Rect yazımdan / şerit halosundan
+    /// gelir. Zaten uyanıksa no-op (`sleep_ticks` yazmadan `end_tick`'e bırakılır).
     fn wake_chunk_idx(&mut self, idx: usize) {
         if self.meta[idx].awake {
             return;
         }
         self.chunks[idx].clear_moved_flags();
-        let m = &mut self.meta[idx];
-        m.awake = true;
-        m.sleep_ticks = 0;
-        if !m.dirty.valid {
-            m.dirty = DirtyRect::FULL;
-            m.dirty_gen = m.dirty_gen.wrapping_add(1);
+        {
+            let m = &mut self.meta[idx];
+            m.awake = true;
+            m.sleep_ticks = 0;
         }
+        self.register_awake(idx);
+    }
+
+    fn register_awake(&mut self, idx: usize) {
+        let key = idx as u16;
+        match self.awake_list.binary_search(&key) {
+            Ok(_) => {}
+            Err(pos) => self.awake_list.insert(pos, key),
+        }
+    }
+
+    /// Faz döngüsü için uyanık chunk indeksleri (sıralı, deterministik).
+    pub fn awake_chunk_indices(&self) -> &[u16] {
+        &self.awake_list
     }
 
     pub fn set(&mut self, wx: i32, wy: i32, material: MaterialId, color_var: u8) -> bool {
@@ -380,15 +411,20 @@ impl PixelWorld {
         }
     }
 
-    /// Hücre yazmadan uyanık tut (bekleyen kimya). `dirty_gen` artmaz.
+    /// Hücre yazmadan uyanık tut (bekleyen kimya). `dirty_gen` artmaz (görsel yok).
+    ///
+    /// KARAR S3-keep-awake: hücre dirty'ye dahil edilir — FULL yokken asit
+    /// tarama kutusunun dışında kalamaz (audit 10.4).
     pub fn keep_awake_no_dirty(&mut self, wx: i32, wy: i32) {
         if !Self::in_bounds(wx, wy) {
             return;
         }
-        let (cx, cy, _, _) = Self::split(wx, wy);
+        let (cx, cy, lx, ly) = Self::split(wx, wy);
         let idx = Self::chunk_index(cx, cy);
         self.wake_chunk_idx(idx);
-        self.meta[idx].wrote_this_tick = true;
+        let m = &mut self.meta[idx];
+        m.wrote_this_tick = true;
+        m.dirty.include(lx as u8, ly as u8);
     }
 
     /// Test/bench: uyanık tut ve idle sayacını sıfırla.
@@ -416,10 +452,19 @@ impl PixelWorld {
 
     pub fn begin_tick(&mut self) {
         self.last_cells_visited = 0;
-        for (chunk, m) in self.chunks.iter_mut().zip(self.meta.iter_mut()) {
-            m.wrote_this_tick = false;
-            if m.awake {
-                chunk.clear_moved_flags();
+        for &idx in &self.awake_list {
+            let idx = idx as usize;
+            self.meta[idx].wrote_this_tick = false;
+            if self.meta[idx].dirty.valid {
+                let d = self.meta[idx].dirty;
+                self.chunks[idx].clear_moved_flags_rect(
+                    d.min_x as usize,
+                    d.min_y as usize,
+                    d.max_x as usize,
+                    d.max_y as usize,
+                );
+            } else {
+                self.chunks[idx].clear_moved_flags();
             }
         }
     }
@@ -427,18 +472,63 @@ impl PixelWorld {
     pub fn end_tick(&mut self) {
         // KARAR S1: idle = bu tick `wrote_this_tick` yok. Quiesce yok.
         // Uyurken FLAG_MOVED bu kapıda silinir (INV-A).
-        for i in 0..self.meta.len() {
-            if self.meta[i].wrote_this_tick {
-                self.meta[i].sleep_ticks = 0;
-            } else if self.meta[i].awake {
-                self.meta[i].sleep_ticks = self.meta[i].sleep_ticks.saturating_add(1);
-                if self.meta[i].sleep_ticks >= SLEEP_AFTER_TICKS {
-                    self.meta[i].awake = false;
-                    self.meta[i].dirty = DirtyRect::INVALID;
-                    self.chunks[i].clear_moved_flags();
+        // KARAR S3-sleep-hang: rect kaçırdığı askıyı uyku eşiğinde dirty'ye al
+        // (INV-B). FULL yok; tarama bir sonraki tick'te o hücreye iner.
+        let mut n = 0usize;
+        for i in 0..self.awake_list.len() {
+            let idx = self.awake_list[i] as usize;
+            if self.meta[idx].wrote_this_tick {
+                self.meta[idx].sleep_ticks = 0;
+                self.awake_list[n] = self.awake_list[i];
+                n += 1;
+            } else if self.meta[idx].awake {
+                self.meta[idx].sleep_ticks = self.meta[idx].sleep_ticks.saturating_add(1);
+                if self.meta[idx].sleep_ticks >= SLEEP_AFTER_TICKS {
+                    if let Some((lx, ly)) = self.first_hanging_in_chunk(idx) {
+                        self.meta[idx].sleep_ticks = 0;
+                        self.meta[idx].dirty.include(lx, ly);
+                        self.awake_list[n] = self.awake_list[i];
+                        n += 1;
+                    } else {
+                        self.meta[idx].awake = false;
+                        self.meta[idx].dirty = DirtyRect::INVALID;
+                        self.chunks[idx].clear_moved_flags();
+                    }
+                } else {
+                    self.awake_list[n] = self.awake_list[i];
+                    n += 1;
                 }
             }
         }
+        self.awake_list.truncate(n);
+    }
+
+    /// INV-B adayı: `falls_down` ve altı boş. Bitplane ile boş satır atlanır.
+    fn first_hanging_in_chunk(&self, idx: usize) -> Option<(u8, u8)> {
+        let cx = idx % WORLD_CHUNKS_X;
+        let cy = idx / WORLD_CHUNKS_X;
+        let chunk = &self.chunks[idx];
+        let base_x = cx * CHUNK_SIZE;
+        let base_y = cy * CHUNK_SIZE;
+        for ly in 0..CHUNK_SIZE {
+            if !chunk.row_has_mobile(ly) {
+                continue;
+            }
+            for lx in 0..CHUNK_SIZE {
+                if !chunk.bit_mobile(lx, ly) {
+                    continue;
+                }
+                if !MATERIALS.falls_down(chunk.material(lx, ly)) {
+                    continue;
+                }
+                let wx = (base_x + lx) as i32;
+                let wy = (base_y + ly) as i32;
+                if self.material(wx, wy - 1).is_empty() {
+                    return Some((lx as u8, ly as u8));
+                }
+            }
+        }
+        None
     }
 
     pub fn paint_disk(&mut self, cx: i32, cy: i32, radius: i32, material: MaterialId) {
@@ -506,9 +596,8 @@ impl PixelWorld {
             world.set(bowl_x1 - 1, wy, STONE, 0);
         }
         // Başlangıçta yazılan chunk'lar uyanık; dirty rect yazımlardan gelir.
-        for m in &mut world.meta {
-            m.awake = true;
-        }
+        // KARAR S3-scene: boş chunk'lar kapıdan geçmez (INV-C); hepsini awake=true
+        // basmak FULL taraması üretmez artık, ama worker listesini de şişirirdi.
         world
     }
 
@@ -518,8 +607,10 @@ impl PixelWorld {
             m.awake = false;
             m.sleep_ticks = SLEEP_AFTER_TICKS;
             m.dirty = DirtyRect::INVALID;
+            m.wrote_this_tick = false;
             chunk.clear_moved_flags();
         }
+        self.awake_list.clear();
     }
 
     /// Bench: tek chunk uyanık, geri kalan uyuyor.
@@ -588,5 +679,30 @@ mod tests {
         let after = *w.chunk_meta(0, 0);
         assert_eq!(before.dirty, after.dirty);
         assert!(after.dirty_gen > before.dirty_gen);
+    }
+
+    #[test]
+    fn wake_from_write_is_not_full() {
+        let mut w = PixelWorld::new(1);
+        w.force_sleep_all();
+        w.set(10, 20, SAND, 0);
+        let d = w.chunk_meta(0, 0).dirty;
+        assert!(d.valid);
+        assert!(d.contains(10, 20));
+        assert!(!d.is_full(), "wake must not stamp FULL, got {d:?}");
+        assert!(d.pixel_count() < 16);
+        assert_eq!(w.awake_chunk_indices(), &[0]);
+    }
+
+    #[test]
+    fn keep_awake_includes_cell_without_bumping_gen() {
+        let mut w = PixelWorld::new(1);
+        w.set(8, 8, SAND, 0);
+        let gen = w.chunk_meta(0, 0).dirty_gen;
+        w.keep_awake_no_dirty(40, 50);
+        let m = w.chunk_meta(0, 0);
+        assert!(m.dirty.contains(40, 50));
+        assert_eq!(m.dirty_gen, gen);
+        assert!(m.wrote_this_tick);
     }
 }

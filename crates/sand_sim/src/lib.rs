@@ -120,6 +120,8 @@ pub fn step(world: &mut PixelWorld) {
 /// `step` ile aynı fizik; blok/yazma sırası `order` (S2 kanıtı, S4 prova).
 pub fn step_with_order(world: &mut PixelWorld, order: VisitOrder) {
     world.begin_tick();
+    #[cfg(debug_assertions)]
+    debug_assert_awake_list(world);
 
     let seed = world.seed;
     let mut deltas: Vec<BlockDelta> = Vec::with_capacity(4096);
@@ -203,10 +205,13 @@ pub fn step_with_order(world: &mut PixelWorld, order: VisitOrder) {
     world.tick = world.tick.wrapping_add(1);
 }
 
-/// Dikiş 2×2'si sol chunk'a ait (x=127). Komşuda sıvı/gaz varsa veya dirty
-/// sınıra dayanmışsa o bloğu kaçırma.
+/// Dikiş 2×2'si sol chunk'a ait (x=127). Dirty sınıra dayanmışsa kenara aç.
+///
+/// KARAR S3-seam-expand: `neighbor_mobile` kaldırıldı — FULL çağında her
+/// komşu-sıvı chunk'ı tam genişliğe açıyordu; rect küçülünce gölü olan
+/// komşu merkeze bir kumu FULL taratırdı. Dikiş borrowed yolda durur.
 fn expand_dirty_for_seams(
-    world: &PixelWorld,
+    _world: &PixelWorld,
     cx: usize,
     cy: usize,
     mut rect: DirtyRect,
@@ -214,24 +219,16 @@ fn expand_dirty_for_seams(
     if !rect.valid {
         return rect;
     }
-    let neighbor_mobile = |ncx: usize, ncy: usize| {
-        let n = world.chunk_meta(ncx, ncy);
-        n.liquid_cells > 0 || n.gas_cells > 0
-    };
-    if cx + 1 < WORLD_CHUNKS_X
-        && (rect.max_x as usize + BORDER_WAKE_PX >= CHUNK_SIZE || neighbor_mobile(cx + 1, cy))
-    {
+    if cx + 1 < WORLD_CHUNKS_X && rect.max_x as usize + BORDER_WAKE_PX >= CHUNK_SIZE {
         rect.max_x = CHUNK_SIZE as u8 - 1;
     }
-    if cx > 0 && (rect.min_x as usize <= BORDER_WAKE_PX || neighbor_mobile(cx - 1, cy)) {
+    if cx > 0 && rect.min_x as usize <= BORDER_WAKE_PX {
         rect.min_x = 0;
     }
-    if cy + 1 < WORLD_CHUNKS_Y
-        && (rect.max_y as usize + BORDER_WAKE_PX >= CHUNK_SIZE || neighbor_mobile(cx, cy + 1))
-    {
+    if cy + 1 < WORLD_CHUNKS_Y && rect.max_y as usize + BORDER_WAKE_PX >= CHUNK_SIZE {
         rect.max_y = CHUNK_SIZE as u8 - 1;
     }
-    if cy > 0 && (rect.min_y as usize <= BORDER_WAKE_PX || neighbor_mobile(cx, cy - 1)) {
+    if cy > 0 && rect.min_y as usize <= BORDER_WAKE_PX {
         rect.min_y = 0;
     }
     rect
@@ -265,50 +262,38 @@ fn row_has_actor_in_span(
 ) -> bool {
     if local_y < CHUNK_SIZE {
         let chunk = world.chunk(cx, cy);
-        for x in min_x..=max_x.min(CHUNK_SIZE - 1) {
-            if MATERIALS.needs_sim(chunk.material(x, local_y)) {
-                return true;
-            }
+        if chunk.span_needs_sim(local_y, min_x, max_x.min(CHUNK_SIZE - 1)) {
+            return true;
         }
         if max_x >= CHUNK_SIZE - 1 && cx + 1 < WORLD_CHUNKS_X {
             let right = world.chunk(cx + 1, cy);
-            for x in 0..=1.min(CHUNK_SIZE - 1) {
-                if MATERIALS.needs_sim(right.material(x, local_y)) {
-                    return true;
-                }
+            if right.span_needs_sim(local_y, 0, 1.min(CHUNK_SIZE - 1)) {
+                return true;
             }
         }
         if min_x == 0 && cx > 0 {
             let left = world.chunk(cx - 1, cy);
-            for x in (CHUNK_SIZE - 2)..CHUNK_SIZE {
-                if MATERIALS.needs_sim(left.material(x, local_y)) {
-                    return true;
-                }
+            if left.span_needs_sim(local_y, CHUNK_SIZE - 2, CHUNK_SIZE - 1) {
+                return true;
             }
         }
         return false;
     }
     if cy + 1 < WORLD_CHUNKS_Y {
         let below = world.chunk(cx, cy + 1);
-        for x in min_x..=max_x.min(CHUNK_SIZE - 1) {
-            if MATERIALS.needs_sim(below.material(x, 0)) {
-                return true;
-            }
+        if below.span_needs_sim(0, min_x, max_x.min(CHUNK_SIZE - 1)) {
+            return true;
         }
         if max_x >= CHUNK_SIZE - 1 && cx + 1 < WORLD_CHUNKS_X {
             let right = world.chunk(cx + 1, cy + 1);
-            for x in 0..=1.min(CHUNK_SIZE - 1) {
-                if MATERIALS.needs_sim(right.material(x, 0)) {
-                    return true;
-                }
+            if right.span_needs_sim(0, 0, 1.min(CHUNK_SIZE - 1)) {
+                return true;
             }
         }
         if min_x == 0 && cx > 0 {
             let left = world.chunk(cx - 1, cy + 1);
-            for x in (CHUNK_SIZE - 2)..CHUNK_SIZE {
-                if MATERIALS.needs_sim(left.material(x, 0)) {
-                    return true;
-                }
+            if left.span_needs_sim(0, CHUNK_SIZE - 2, CHUNK_SIZE - 1) {
+                return true;
             }
         }
     }
@@ -341,19 +326,21 @@ fn for_each_block_in_phase(
     mut visit: impl FnMut(i32, i32),
 ) {
     // KARAR S2-wake: uyanık kümesi compute sırasında donmuş (yazı yok).
-    for cy in 0..WORLD_CHUNKS_Y {
-        for cx in 0..WORLD_CHUNKS_X {
-            let meta = world.chunk_meta(cx, cy);
-            if !meta.awake {
-                continue;
-            }
-            if meta.dirty.valid {
-                let rect =
-                    expand_dirty_for_seams(world, cx, cy, meta.dirty.block_aligned_expanded());
-                for_each_owned_block(world, cx, cy, &rect, ox, oy, &mut visit);
-            }
-            for_each_borrowed_block(world, cx, cy, ox, oy, &mut visit);
+    // KARAR S3-workers: sıralı awake_list; yazma dalgası yeni uyananı ekler,
+    // bir sonraki faz görür.
+    for &idx in world.awake_chunk_indices() {
+        let idx = idx as usize;
+        let cx = idx % WORLD_CHUNKS_X;
+        let cy = idx / WORLD_CHUNKS_X;
+        let meta = world.chunk_meta(cx, cy);
+        if !meta.awake {
+            continue;
         }
+        if meta.dirty.valid {
+            let rect = expand_dirty_for_seams(world, cx, cy, meta.dirty.block_aligned_expanded());
+            for_each_owned_block(world, cx, cy, &rect, ox, oy, &mut visit);
+        }
+        for_each_borrowed_block(world, cx, cy, ox, oy, &mut visit);
     }
 }
 
@@ -380,6 +367,18 @@ fn for_each_owned_block(
     while y <= y_limit {
         let top_y = y + 1;
         let wy = base_y + y;
+        let chunk = world.chunk(cx, cy);
+        // KARAR S3-skip-full: iki satır u64::MAX occupied ve sıvı/gaz yok →
+        // yalnız kum+taş, boş yok, yoğunluk-swap yok (tek toz). Anayasa §3.
+        if top_y < CHUNK_SIZE
+            && chunk.row_fully_occupied(y)
+            && chunk.row_fully_occupied(top_y)
+            && !chunk.row_has_fluid(y)
+            && !chunk.row_has_fluid(top_y)
+        {
+            y += 2;
+            continue;
+        }
         // Gaz alt satırdan yükselir; iki satırı da yokla (Dilim 2.1 dikiş peek'i korunur).
         if !span_has_actor_at_block(world, cx, cy, top_y, ox, rect, x_limit)
             && !span_has_actor_at_block(world, cx, cy, y, ox, rect, x_limit)
@@ -398,7 +397,14 @@ fn for_each_owned_block(
                     x += 2;
                 }
                 let word_x_limit = if end == CHUNK_SIZE { x_limit } else { end - 2 };
-                if world.chunk(cx, cy).occupied_word(y, word) == 0
+                let top_in = top_y < CHUNK_SIZE;
+                let mobile = chunk.mobile_word(y, word)
+                    | if top_in {
+                        chunk.mobile_word(top_y, word)
+                    } else {
+                        0
+                    };
+                if mobile == 0
                     && !row_has_actor_in_span(
                         world,
                         cx,
@@ -427,6 +433,16 @@ fn for_each_owned_block(
         } else {
             let mut x = (rect.min_x as usize | 1).max(1);
             while x <= x_limit && x <= rect.max_x as usize {
+                if x + 1 < CHUNK_SIZE
+                    && top_y < CHUNK_SIZE
+                    && !chunk.bit_mobile(x, y)
+                    && !chunk.bit_mobile(x + 1, y)
+                    && !chunk.bit_mobile(x, top_y)
+                    && !chunk.bit_mobile(x + 1, top_y)
+                {
+                    x += 2;
+                    continue;
+                }
                 let wx = (base_x + x) as i32;
                 visit(wx, wy as i32);
                 x += 2;
@@ -507,7 +523,23 @@ fn for_each_borrowed_block(
     }
 }
 
-/// INV-A/B: uyuyan chunk'ta `FLAG_MOVED` yok; `falls_down` + altı boş yok.
+/// Worker listesi meta.awake ile birebir (INV-C kapısı).
+#[cfg(debug_assertions)]
+fn debug_assert_awake_list(world: &PixelWorld) {
+    let mut expected: Vec<u16> = world
+        .meta
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.awake)
+        .map(|(i, _)| i as u16)
+        .collect();
+    expected.sort_unstable();
+    debug_assert_eq!(
+        expected,
+        world.awake_chunk_indices(),
+        "awake_list desync vs meta.awake"
+    );
+}
 ///
 /// Kenar-şerit (uyanık hücre, komşu uyuyor) 1 tick in-flight yüzünden
 /// yanlış pozitif verir; asıl donma uyuyan chunk'ta kalır.
@@ -1378,7 +1410,16 @@ mod tests {
         }
         step(&mut w);
         w.force_sleep_all();
-        w.set(10, 20, SAND, 0);
+        // S3: uyanış FULL değil. In-flight suyu dirty'ye yaz (force_sleep
+        // INV-B'yi bilinçli kırar; üretim yolunda askı uyumaz).
+        for x in 40..90 {
+            for y in 50..61 {
+                if w.material(x, y) == WATER {
+                    let cell = w.cell(x, y);
+                    w.set_cell(x, y, cell);
+                }
+            }
+        }
         for _ in 0..25 {
             step(&mut w);
         }
@@ -1426,6 +1467,11 @@ mod tests {
         assert!(w.cell(seam + 8, 39).moved() || w.cell(seam + 9, 39).moved());
         w.force_sleep_all();
         w.set(seam - 1, 40, WATER, 0);
+        // S3: in-flight su FULL taramaya sığmıyordu; dirty'ye al.
+        let c8 = w.cell(seam + 8, 39);
+        let c9 = w.cell(seam + 9, 39);
+        w.set_cell(seam + 8, 39, c8);
+        w.set_cell(seam + 9, 39, c9);
         for _ in 0..50 {
             step(&mut w);
         }

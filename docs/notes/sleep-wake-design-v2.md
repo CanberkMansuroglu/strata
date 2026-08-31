@@ -20,7 +20,7 @@ Audit (a) kanıtlı, (b) yapısal. v2:
 | Dikiş 2×2 yalnız sahip uyanıksa | örtüşen **herhangi** uyanık chunk işler (kanonik işlemci) |
 | Sınır şeridi 4-komşu | Chebyshev: köşe yazımı 8-komşu (köşegen dahil) |
 | Quiesce yüzey/kuyu sezgiseli | **yok**. Idle = işlenen bloklar `wrote_this_tick` üretmedi |
-| Uyanışta dirty FULL | aynı (S3 küçültür) |
+| Uyanışta dirty FULL | S3: yazım+şerit rect; uyku eşiğinde askı include |
 
 Kare-paritesi (`moved ≡ flags.bit0 == tick.bit0`) denendi ve **reddedildi**:
 istiflenmiş yoğunluk-swap'te her tick çiftin biri "done" görünür, kum suda
@@ -116,9 +116,8 @@ if already awake: return          // sleep_ticks'e dokunma
 clear_moved_flags()               // INV-A / uyanış sızıntısı
 awake = true
 sleep_ticks = 0
-if !dirty.valid:
-    dirty = FULL                  // S3: gerçek rect
-    dirty_gen++
+// S3: FULL yok. Dirty yazım/şerit include ile dolar.
+register_awake(idx)               // sıralı worker listesi
 ```
 
 Kim çağırır (hepsi bu kapıdan):
@@ -128,7 +127,7 @@ Kim çağırır (hepsi bu kapıdan):
 | `set_cell` → `note_write(progress=true)` | evet | Asıl yol. Sınırda komşu şerit |
 | `set_cell_no_progress` | hayır | Dirty+uyanış var; idle sayacı durmaz |
 | Sınır şeridi (Chebyshev) | komşuda `progress` ile | Köşe: köşegen chunk da |
-| `keep_awake_no_dirty` | evet | Bekleyen asit (`lookup` Some, zar tutmasa). `dirty_gen` artmaz |
+| `keep_awake_no_dirty` | evet | Bekleyen asit. S3: hücre dirty'ye girer; `dirty_gen` artmaz |
 | `wake_chunk` (test/bench) | hayır | ardından `sleep_ticks=0` (zaten uyanıksa da) |
 | `wake_only` | — | `force_sleep_all` + `wake_chunk` |
 
@@ -155,9 +154,12 @@ if wrote_this_tick: sleep_ticks = 0
 else if awake:
     sleep_ticks += 1
     if sleep_ticks >= SLEEP_AFTER_TICKS:   // 4
-        awake = false
-        dirty = INVALID
-        clear_moved_flags()                // INV-A
+        if hanging in chunk:               // S3-sleep-hang (INV-B kapısı)
+            dirty.include(hanging); stay awake
+        else:
+            awake = false
+            dirty = INVALID
+            clear_moved_flags()            // INV-A
 ```
 
 `force_sleep_all` askıda maddeyi bilinçli uyutabilir (test kurulum); latch'i
@@ -259,11 +261,11 @@ INV-B taraması **yalnız uyuyan chunk** — donma orada kalır.
 
 ### INV-C (yan ürün) — tek kapı
 
-Uyandırma durum alanlarını (`awake`, `sleep_ticks`, FLAG_MOVED, invalid
-dirty → FULL) yalnız `wake_chunk_idx` yazar. `note_write` / şerit /
-`keep_awake` / bench hepsi oradan geçer. Audit "uyanışta eski durum
-sızması": latch uyanışta silinir; dirty invalid ise her uyanış aynı
-FULL basar.
+Uyandırma durum alanlarını (`awake`, `sleep_ticks`, FLAG_MOVED) yalnız
+`wake_chunk_idx` yazar. Dirty S3'te yazım/şerit `include` ile dolar; invalid
+iken FULL basılmaz. `note_write` / şerit / `keep_awake` / bench hepsi
+uyandırma kapısından geçer. Audit "uyanışta eski durum sızması": latch
+uyanışta silinir.
 
 ---
 
@@ -286,6 +288,6 @@ kanonik işlemci ve INV-A/B aynı. S4 rayon bu argümana biner.
 
 ## 10. Kapsam dışı (S1)
 
-Gerçek dirty rect (S3), bitplane skip onarımı, rayon (S4), yeni materyal,
-particle, ısı. Görsel kum/su karakteri: şev, düzleşme `hi-lo≤2`, dikiş
-sürekliliği — mevcut davranış testleri.
+S1'de: gerçek dirty rect, bitplane skip, rayon. S3 dirty+perf kapandı
+(`docs/notes/s3-dirty-rect-perf.md`). S4 rayon. Görsel kum/su karakteri:
+şev, düzleşme `hi-lo≤2`, dikiş sürekliliği — mevcut davranış testleri.
