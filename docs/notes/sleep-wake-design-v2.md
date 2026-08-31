@@ -267,14 +267,11 @@ FULL basar.
 
 ---
 
-## 8. S2 notu (bu dilimde yok — kapı)
+## 8. S2 (kapandı)
 
-Kum/sıvı çapraz kuralı aynı fazda komşu bloğun hücresini okur
-(`should_take_diagonal` peek). Tek thread'de sıra maskeler; rayon'da
-yarış. S2: bir fazda hiçbir blok aynı fazda yazılabilecek hücreyi
-okumaz. S1 kanonik işlemci bunu **bozmaz** (hâlâ tek thread, sabit
-sıra). S2 halo/iki-dalga, `apply_borrowed_seams` ile aynı örtüşme
-kümesini kullanacak.
+Aynı-faz çapraz peek: `docs/notes/phase-independence-s2.md`. Faz dış /
+chunk iç, iki dalga (compute `&PixelWorld` + deferred yazım). S1
+kanonik işlemci ve INV-A/B aynı. S4 rayon bu argümana biner.
 
 ---
 
