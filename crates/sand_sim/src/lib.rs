@@ -1,14 +1,15 @@
 //! Blok-CA (Margolus 2×2) çekirdeği + sabit faz sırası.
 //!
-//! Paralellik (rayon), temporal LOD ve frame bütçesi M2'nin işi — burada yok.
+//! KARAR S2: faz-içi bloklar bağımsız (ertelenmiş yazım). rayon S4.
 
 #![forbid(unsafe_code)]
 
 mod rules;
 
-use crate::rules::{age_gases, apply_reactions, update_block};
+use crate::rules::{age_gases, apply_block_delta, apply_reactions, update_block, BlockDelta};
 use sand_core::{
-    DirtyRect, PixelWorld, BORDER_WAKE_PX, CHUNK_SIZE, MATERIALS, WORLD_CHUNKS_X, WORLD_CHUNKS_Y,
+    positional_rand, DirtyRect, PixelWorld, BORDER_WAKE_PX, CHUNK_SIZE, MATERIALS, WORLD_CHUNKS_X,
+    WORLD_CHUNKS_Y,
 };
 
 /// Simülasyon sabit adımı (render'dan bağımsız).
@@ -101,31 +102,95 @@ fn simulate_display_frames(
 /// KARAR: faz sırası belgede yazıldığı gibi sabit — determinizm için değişmez.
 pub const PHASE_OFFSETS: [(usize, usize); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
 
+/// Faz-içi blok gezim sırası. Üretim `Spatial`; testler sıra bağımsızlığını kanıtlar.
+///
+/// KARAR S2: compute tüm bloklarda bitmeden yazılmaz → sıra sonucu değiştirmez.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VisitOrder {
+    Spatial,
+    Reverse,
+    Permute(u64),
+}
+
 /// Bir simülasyon tick'i: 4 Margolus fazı, hücre başına en fazla bir hareket.
 pub fn step(world: &mut PixelWorld) {
+    step_with_order(world, VisitOrder::Spatial);
+}
+
+/// `step` ile aynı fizik; blok/yazma sırası `order` (S2 kanıtı, S4 prova).
+pub fn step_with_order(world: &mut PixelWorld, order: VisitOrder) {
     world.begin_tick();
 
-    // KARAR: chunk gezim sırası sabit (cy, cx) — sonuç sıradan bağımsız olmalı.
-    for cy in 0..WORLD_CHUNKS_Y {
-        for cx in 0..WORLD_CHUNKS_X {
-            let (awake, dirty) = {
-                let m = world.chunk_meta(cx, cy);
-                (m.awake, m.dirty)
-            };
-            if !awake {
-                continue;
-            }
-            if dirty.valid {
-                let rect = expand_dirty_for_seams(world, cx, cy, dirty.block_aligned_expanded());
-                for &(ox, oy) in &PHASE_OFFSETS {
-                    apply_phase(world, cx, cy, &rect, ox, oy);
-                    apply_borrowed_seams(world, cx, cy, ox, oy);
+    let seed = world.seed;
+    let mut deltas: Vec<BlockDelta> = Vec::with_capacity(4096);
+    let mut coords: Vec<(i32, i32)> = Vec::new();
+
+    // KARAR S2-loop: faz dış, chunk iç — tüm uyanık chunk'lar aynı fazı paylaşır.
+    for &(ox, oy) in &PHASE_OFFSETS {
+        deltas.clear();
+        let tick = world.tick;
+        match order {
+            VisitOrder::Spatial => {
+                let mut visited = 0u64;
+                {
+                    let world_ref: &PixelWorld = world;
+                    for_each_block_in_phase(world_ref, ox, oy, |wx, wy| {
+                        visited += 1;
+                        if let Some(d) = update_block(world_ref, wx, wy, seed, tick) {
+                            deltas.push(d);
+                        }
+                    });
                 }
-            } else {
-                for &(ox, oy) in &PHASE_OFFSETS {
-                    apply_borrowed_seams(world, cx, cy, ox, oy);
+                world.last_cells_visited += visited;
+            }
+            VisitOrder::Reverse | VisitOrder::Permute(_) => {
+                coords.clear();
+                {
+                    let world_ref: &PixelWorld = world;
+                    for_each_block_in_phase(world_ref, ox, oy, |wx, wy| coords.push((wx, wy)));
+                }
+                match order {
+                    VisitOrder::Reverse => coords.reverse(),
+                    VisitOrder::Permute(salt) => {
+                        let phase_salt = tick.wrapping_add((ox as u32) * 2 + oy as u32);
+                        coords.sort_by_key(|&(wx, wy)| positional_rand(salt, wx, wy, phase_salt));
+                    }
+                    VisitOrder::Spatial => unreachable!(),
+                }
+                #[cfg(debug_assertions)]
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    for &(wx, wy) in &coords {
+                        assert!(
+                            seen.insert((wx, wy)),
+                            "duplicate Margolus block ({wx},{wy}) in phase ox={ox} oy={oy}"
+                        );
+                    }
+                }
+                let mut visited = 0u64;
+                {
+                    let world_ref: &PixelWorld = world;
+                    for &(wx, wy) in &coords {
+                        visited += 1;
+                        if let Some(d) = update_block(world_ref, wx, wy, seed, tick) {
+                            deltas.push(d);
+                        }
+                    }
+                }
+                world.last_cells_visited += visited;
+                match order {
+                    VisitOrder::Reverse => deltas.reverse(),
+                    VisitOrder::Permute(salt) => {
+                        // KARAR S2: yazma sırası compute sırasından bağımsız karıştırılır.
+                        let write_salt = salt ^ 0x9E37_79B9_7F4A_7C15;
+                        deltas.sort_by_key(|d| positional_rand(write_salt, d.x, d.y, tick));
+                    }
+                    VisitOrder::Spatial => unreachable!(),
                 }
             }
+        }
+        for d in deltas.drain(..) {
+            apply_block_delta(world, d);
         }
     }
 
@@ -269,16 +334,38 @@ fn span_has_actor_at_block(
     row_has_actor_in_span(world, cx, cy, local_y, x0, max_x)
 }
 
-fn apply_phase(
-    world: &mut PixelWorld,
+fn for_each_block_in_phase(
+    world: &PixelWorld,
+    ox: usize,
+    oy: usize,
+    mut visit: impl FnMut(i32, i32),
+) {
+    // KARAR S2-wake: uyanık kümesi compute sırasında donmuş (yazı yok).
+    for cy in 0..WORLD_CHUNKS_Y {
+        for cx in 0..WORLD_CHUNKS_X {
+            let meta = world.chunk_meta(cx, cy);
+            if !meta.awake {
+                continue;
+            }
+            if meta.dirty.valid {
+                let rect =
+                    expand_dirty_for_seams(world, cx, cy, meta.dirty.block_aligned_expanded());
+                for_each_owned_block(world, cx, cy, &rect, ox, oy, &mut visit);
+            }
+            for_each_borrowed_block(world, cx, cy, ox, oy, &mut visit);
+        }
+    }
+}
+
+fn for_each_owned_block(
+    world: &PixelWorld,
     cx: usize,
     cy: usize,
     rect: &DirtyRect,
     ox: usize,
     oy: usize,
+    visit: &mut impl FnMut(i32, i32),
 ) {
-    let seed = world.seed;
-    let tick = world.tick;
     let base_x = cx * CHUNK_SIZE;
     let base_y = cy * CHUNK_SIZE;
 
@@ -333,7 +420,7 @@ fn apply_phase(
                 }
                 while x <= word_x_limit && x <= rect.max_x as usize {
                     let wx = (base_x + x) as i32;
-                    update_block(world, wx, wy as i32, seed, tick);
+                    visit(wx, wy as i32);
                     x += 2;
                 }
             }
@@ -341,7 +428,7 @@ fn apply_phase(
             let mut x = (rect.min_x as usize | 1).max(1);
             while x <= x_limit && x <= rect.max_x as usize {
                 let wx = (base_x + x) as i32;
-                update_block(world, wx, wy as i32, seed, tick);
+                visit(wx, wy as i32);
                 x += 2;
             }
         }
@@ -374,9 +461,14 @@ fn canonical_awake_processor(world: &PixelWorld, wx: i32, wy: i32) -> Option<(us
 }
 
 /// Sahibi uyuyan, bu uyanık chunk'a örtüşen 2×2'ler (sol / alt / köşe).
-fn apply_borrowed_seams(world: &mut PixelWorld, cx: usize, cy: usize, ox: usize, oy: usize) {
-    let seed = world.seed;
-    let tick = world.tick;
+fn for_each_borrowed_block(
+    world: &PixelWorld,
+    cx: usize,
+    cy: usize,
+    ox: usize,
+    oy: usize,
+    visit: &mut impl FnMut(i32, i32),
+) {
     let base_x = (cx * CHUNK_SIZE) as i32;
     let base_y = (cy * CHUNK_SIZE) as i32;
 
@@ -387,7 +479,7 @@ fn apply_borrowed_seams(world: &mut PixelWorld, cx: usize, cy: usize, ox: usize,
         while ly <= y_limit {
             let wy = base_y + ly as i32;
             if canonical_awake_processor(world, wx, wy) == Some((cx, cy)) {
-                update_block(world, wx, wy, seed, tick);
+                visit(wx, wy);
             }
             ly += 2;
         }
@@ -400,7 +492,7 @@ fn apply_borrowed_seams(world: &mut PixelWorld, cx: usize, cy: usize, ox: usize,
         while lx <= x_limit {
             let wx = base_x + lx as i32;
             if canonical_awake_processor(world, wx, wy) == Some((cx, cy)) {
-                update_block(world, wx, wy, seed, tick);
+                visit(wx, wy);
             }
             lx += 2;
         }
@@ -410,7 +502,7 @@ fn apply_borrowed_seams(world: &mut PixelWorld, cx: usize, cy: usize, ox: usize,
         let wx = base_x - 1;
         let wy = base_y - 1;
         if canonical_awake_processor(world, wx, wy) == Some((cx, cy)) {
-            update_block(world, wx, wy, seed, tick);
+            visit(wx, wy);
         }
     }
 }

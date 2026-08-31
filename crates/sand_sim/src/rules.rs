@@ -7,14 +7,52 @@ use sand_core::{
     MATERIALS, SMOKE_LIFETIME, WORLD_CHUNKS_X, WORLD_CHUNKS_Y,
 };
 
+/// 2×2 çıktısı; yazma dalgası bitmeden canlı ızgaraya girmez.
+///
+/// KARAR S2-snapshot: compute `&PixelWorld` (halo = faz başı), yazma ayrı.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockDelta {
+    pub x: i32,
+    pub y: i32,
+    pub a: Cell,
+    pub b: Cell,
+    pub c: Cell,
+    pub d: Cell,
+    pub progress: bool,
+}
+
+pub(crate) fn apply_block_delta(world: &mut PixelWorld, delta: BlockDelta) {
+    let write = |world: &mut PixelWorld, wx: i32, wy: i32, new: Cell| {
+        let old = world.cell(wx, wy);
+        if new != old {
+            if delta.progress {
+                world.set_cell(wx, wy, new);
+            } else {
+                world.set_cell_no_progress(wx, wy, new);
+            }
+        }
+    };
+    write(world, delta.x, delta.y + 1, delta.a);
+    write(world, delta.x + 1, delta.y + 1, delta.b);
+    write(world, delta.x, delta.y, delta.c);
+    write(world, delta.x + 1, delta.y, delta.d);
+}
+
 /// 2×2 (Y-yukarı), dünya koordinatında:
 /// ```text
 /// A (x, y+1)   B (x+1, y+1)
 /// C (x, y)     D (x+1, y)
 /// ```
-pub(crate) fn update_block(world: &mut PixelWorld, x: i32, y: i32, seed: u64, tick: u32) {
-    world.last_cells_visited += 1;
-
+///
+/// KARAR S2: yazmaz; halo peek canlı post-write görmez (çağıran tüm
+/// compute bitmeden `apply_block_delta` çağırmaz).
+pub(crate) fn update_block(
+    world: &PixelWorld,
+    x: i32,
+    y: i32,
+    seed: u64,
+    tick: u32,
+) -> Option<BlockDelta> {
     let a = world.cell(x, y + 1);
     let b = world.cell(x + 1, y + 1);
     let c = world.cell(x, y);
@@ -25,7 +63,7 @@ pub(crate) fn update_block(world: &mut PixelWorld, x: i32, y: i32, seed: u64, ti
         && !MATERIALS.needs_sim(c.material)
         && !MATERIALS.needs_sim(d.material)
     {
-        return;
+        return None;
     }
 
     let mut out_a = a;
@@ -63,7 +101,9 @@ pub(crate) fn update_block(world: &mut PixelWorld, x: i32, y: i32, seed: u64, ti
     // 2. Taş (Solid) asla yazılmaz / yer değiştirmez.
     // 3. Çapraz: A→D (sağ-aşağı), B→C (sol-aşağı). Karşı çapraz blok dışında —
     //    simetri için o hücreyi okuruz (yazmayız). İki çapraz da boşsa konumsal
-    //    RNG yön seçer. M2'de bu peek halo/iki-dalga ile değişecek.
+    //    RNG yön seçer.
+    // KARAR S2-snapshot: karşı hücre faz başı doluluğu (önceki faz); aynı
+    // fazdaki kardeş yazısı görünmez.
     if !a_done
         && MATERIALS.falls_down(out_a.material)
         && !c.material.is_empty()
@@ -170,19 +210,18 @@ pub(crate) fn update_block(world: &mut PixelWorld, x: i32, y: i32, seed: u64, ti
 
     let after_gas = (out_a, out_b, out_c, out_d);
     let progressed = before_liquid_h != (a, b, c, d) || after_gas != after_liquid_h;
-    let write = |world: &mut PixelWorld, wx: i32, wy: i32, old: Cell, new: Cell| {
-        if new != old {
-            if progressed {
-                world.set_cell(wx, wy, new);
-            } else {
-                world.set_cell_no_progress(wx, wy, new);
-            }
-        }
-    };
-    write(world, x, y + 1, a, out_a);
-    write(world, x + 1, y + 1, b, out_b);
-    write(world, x, y, c, out_c);
-    write(world, x + 1, y, d, out_d);
+    if out_a == a && out_b == b && out_c == c && out_d == d {
+        return None;
+    }
+    Some(BlockDelta {
+        x,
+        y,
+        a: out_a,
+        b: out_b,
+        c: out_c,
+        d: out_d,
+        progress: progressed,
+    })
 }
 
 fn try_density_swap(
