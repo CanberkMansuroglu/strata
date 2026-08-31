@@ -540,6 +540,10 @@ const REACT_DIRS: [(i32, i32); 4] = [(0, 1), (1, 0), (0, -1), (-1, 0)];
 ///
 /// KARAR S1: uyanık chunk, uyuyan komşunun sınır asidini de tarar (dikiş kimyası
 /// sahip uyuyor diye donmasın). Aynı asit iki komşudan görülürse tick'te bir kez.
+///
+/// KARAR S4-react: bu geçiş **seri** kalır — worker listesi `(cy,cx)` + asit
+/// tarama sırası sabit. 1≡N'i bozmaz: thread sayısı yalnız Margolus compute'a
+/// girer; reaksiyon faz bariyerinden sonra tek thread'de, sırası N'den bağımsız.
 pub(crate) fn apply_reactions(world: &mut PixelWorld) {
     let seed = world.seed;
     let tick = world.tick;

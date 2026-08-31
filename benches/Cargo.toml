@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 sand_core = { workspace = true }
 sand_sim = { workspace = true }
+rayon = "1.11"
 
 [dev-dependencies]
 criterion = { workspace = true }

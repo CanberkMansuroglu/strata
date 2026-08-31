@@ -393,6 +393,7 @@ name = "benches"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "rayon",
  "sand_core",
  "sand_sim",
 ]
@@ -4776,6 +4777,7 @@ version = "0.1.0"
 name = "sand_sim"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "sand_core",
 ]
 

@@ -7,3 +7,4 @@ description = "Block-CA (Margolus) kernel and phase scheduler"
 
 [dependencies]
 sand_core = { workspace = true }
+rayon = "1.11"

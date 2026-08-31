@@ -1,12 +1,14 @@
 //! Blok-CA (Margolus 2×2) çekirdeği + sabit faz sırası.
 //!
-//! KARAR S2: faz-içi bloklar bağımsız (ertelenmiş yazım). rayon S4.
+//! KARAR S2: faz-içi bloklar bağımsız (ertelenmiş yazım).
+//! KARAR S4: compute dalgası rayon; yazma `(y,x)` sıralı birleşir.
 
 #![forbid(unsafe_code)]
 
 mod rules;
 
 use crate::rules::{age_gases, apply_block_delta, apply_reactions, update_block, BlockDelta};
+use rayon::prelude::*;
 use sand_core::{
     positional_rand, DirtyRect, PixelWorld, BORDER_WAKE_PX, CHUNK_SIZE, MATERIALS, WORLD_CHUNKS_X,
     WORLD_CHUNKS_Y,
@@ -112,86 +114,103 @@ pub enum VisitOrder {
     Permute(u64),
 }
 
+/// `STRATA_THREADS` (pozitif) veya `available_parallelism`. 1 = rayon yok.
+///
+/// KARAR S4-threads: varsayılan mantıksal paralellik; 1≡N için test açık `n` verir.
+pub fn configured_thread_count() -> usize {
+    if let Ok(s) = std::env::var("STRATA_THREADS") {
+        if let Ok(n) = s.parse::<usize>() {
+            if n >= 1 {
+                return n;
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+/// Özel havuzda `f` çalıştır. `n <= 1` ise havuz yok (seri). Bench / 1≡N.
+pub fn with_thread_count<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
+    if n <= 1 {
+        f()
+    } else {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .expect("STRATA sim thread pool")
+            .install(f)
+    }
+}
+
 /// Bir simülasyon tick'i: 4 Margolus fazı, hücre başına en fazla bir hareket.
 pub fn step(world: &mut PixelWorld) {
-    step_with_order(world, VisitOrder::Spatial);
+    step_inner(
+        world,
+        VisitOrder::Spatial,
+        configured_thread_count(),
+        true,
+    );
 }
 
 /// `step` ile aynı fizik; blok/yazma sırası `order` (S2 kanıtı, S4 prova).
 pub fn step_with_order(world: &mut PixelWorld, order: VisitOrder) {
+    step_inner(world, order, configured_thread_count(), true);
+}
+
+/// `threads <= 1` seri compute (rayon yok). `threads > 1` faz-içi `par_iter`.
+///
+/// Yazma her durumda `(y, x)` sıralı — thread sayısı uygulanma sırasını değiştirmez.
+pub fn step_with_order_threads(world: &mut PixelWorld, order: VisitOrder, threads: usize) {
+    step_inner(world, order, threads, false);
+}
+
+fn step_inner(world: &mut PixelWorld, order: VisitOrder, threads: usize, throttle: bool) {
+    let want_parallel = threads > 1;
     world.begin_tick();
     #[cfg(debug_assertions)]
     debug_assert_awake_list(world);
 
     let seed = world.seed;
-    let mut deltas: Vec<BlockDelta> = Vec::with_capacity(4096);
     let mut coords: Vec<(i32, i32)> = Vec::new();
 
     // KARAR S2-loop: faz dış, chunk iç — tüm uyanık chunk'lar aynı fazı paylaşır.
     for &(ox, oy) in &PHASE_OFFSETS {
-        deltas.clear();
+        coords.clear();
         let tick = world.tick;
+        {
+            let world_ref: &PixelWorld = world;
+            for_each_block_in_phase(world_ref, ox, oy, |wx, wy| coords.push((wx, wy)));
+        }
         match order {
-            VisitOrder::Spatial => {
-                let mut visited = 0u64;
-                {
-                    let world_ref: &PixelWorld = world;
-                    for_each_block_in_phase(world_ref, ox, oy, |wx, wy| {
-                        visited += 1;
-                        if let Some(d) = update_block(world_ref, wx, wy, seed, tick) {
-                            deltas.push(d);
-                        }
-                    });
-                }
-                world.last_cells_visited += visited;
-            }
-            VisitOrder::Reverse | VisitOrder::Permute(_) => {
-                coords.clear();
-                {
-                    let world_ref: &PixelWorld = world;
-                    for_each_block_in_phase(world_ref, ox, oy, |wx, wy| coords.push((wx, wy)));
-                }
-                match order {
-                    VisitOrder::Reverse => coords.reverse(),
-                    VisitOrder::Permute(salt) => {
-                        let phase_salt = tick.wrapping_add((ox as u32) * 2 + oy as u32);
-                        coords.sort_by_key(|&(wx, wy)| positional_rand(salt, wx, wy, phase_salt));
-                    }
-                    VisitOrder::Spatial => unreachable!(),
-                }
-                #[cfg(debug_assertions)]
-                {
-                    let mut seen = std::collections::HashSet::new();
-                    for &(wx, wy) in &coords {
-                        assert!(
-                            seen.insert((wx, wy)),
-                            "duplicate Margolus block ({wx},{wy}) in phase ox={ox} oy={oy}"
-                        );
-                    }
-                }
-                let mut visited = 0u64;
-                {
-                    let world_ref: &PixelWorld = world;
-                    for &(wx, wy) in &coords {
-                        visited += 1;
-                        if let Some(d) = update_block(world_ref, wx, wy, seed, tick) {
-                            deltas.push(d);
-                        }
-                    }
-                }
-                world.last_cells_visited += visited;
-                match order {
-                    VisitOrder::Reverse => deltas.reverse(),
-                    VisitOrder::Permute(salt) => {
-                        // KARAR S2: yazma sırası compute sırasından bağımsız karıştırılır.
-                        let write_salt = salt ^ 0x9E37_79B9_7F4A_7C15;
-                        deltas.sort_by_key(|d| positional_rand(write_salt, d.x, d.y, tick));
-                    }
-                    VisitOrder::Spatial => unreachable!(),
-                }
+            VisitOrder::Spatial => {}
+            VisitOrder::Reverse => coords.reverse(),
+            VisitOrder::Permute(salt) => {
+                let phase_salt = tick.wrapping_add((ox as u32) * 2 + oy as u32);
+                coords.sort_by_key(|&(wx, wy)| positional_rand(salt, wx, wy, phase_salt));
             }
         }
-        for d in deltas.drain(..) {
+        #[cfg(debug_assertions)]
+        {
+            let mut seen = std::collections::HashSet::new();
+            for &(wx, wy) in &coords {
+                assert!(
+                    seen.insert((wx, wy)),
+                    "duplicate Margolus block ({wx},{wy}) in phase ox={ox} oy={oy}"
+                );
+            }
+        }
+        world.last_cells_visited += coords.len() as u64;
+
+        // KARAR S4-throttle: üretim `step` küçük fazı seri tutar (rayon > iş).
+        // Test/bench `step_with_order_threads` eşiği yok — 1≡N gerçek par_iter.
+        const PAR_MIN_BLOCKS: usize = 256;
+        let parallel = want_parallel && (!throttle || coords.len() >= PAR_MIN_BLOCKS);
+        let mut deltas = compute_block_deltas(world, &coords, seed, tick, parallel);
+        // KARAR S4-merge: üretim sırası thread-zamanlamasına bağlı; uygulanma
+        // (y,x) anahtarına göre sabit.
+        deltas.sort_by_key(|d| (d.y, d.x));
+        for d in deltas {
             apply_block_delta(world, d);
         }
     }
@@ -203,6 +222,31 @@ pub fn step_with_order(world: &mut PixelWorld, order: VisitOrder) {
     #[cfg(debug_assertions)]
     assert_sleep_invariants(world);
     world.tick = world.tick.wrapping_add(1);
+}
+
+/// KARAR S4-granule: iş birimi tek Margolus 2×2 (coord listesi). Chunk-granule
+/// `tick_half_chunk` gibi tek-chunk yükü paralelleştirmez; şerit/blok listesi eder.
+fn compute_block_deltas(
+    world: &PixelWorld,
+    coords: &[(i32, i32)],
+    seed: u64,
+    tick: u32,
+    parallel: bool,
+) -> Vec<BlockDelta> {
+    if coords.is_empty() {
+        return Vec::new();
+    }
+    if parallel {
+        coords
+            .par_iter()
+            .filter_map(|&(wx, wy)| update_block(world, wx, wy, seed, tick))
+            .collect()
+    } else {
+        coords
+            .iter()
+            .filter_map(|&(wx, wy)| update_block(world, wx, wy, seed, tick))
+            .collect()
+    }
 }
 
 /// Dikiş 2×2'si sol chunk'a ait (x=127). Dirty sınıra dayanmışsa kenara aç.

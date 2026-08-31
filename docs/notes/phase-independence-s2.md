@@ -264,6 +264,55 @@ S2 onu bozmaz, faz başı görüntüye bağlar.
 
 ## 8. Kapsam dışı
 
-Dirty rect FULL (S3), rayon (S4), reaksiyon/gaz paralelliği, yeni
-materyal. S4 önkoşulu: bu argüman + shuffle testi yeşil; sonra 1
-thread ≡ N thread.
+Dirty rect FULL (S3'te kapandı), rayon (S4 — aşağıda ek). S4 önkoşulu:
+bu argüman + shuffle testi yeşil; sonra 1 thread ≡ N thread.
+
+---
+
+## 9. S4 eki — yazma sırası thread sayısından bağımsız
+
+S2 §4: compute donmuş ızgarada; yazmalar örtüşmez, sıra komütatif. S4 bu
+komütatifliği **sabit bir uygulanma sırasına** bağlar ki sayaçlar ve
+yan etki sırası (dirty_gen, `awake_list` insert, Chebyshev) de 1≡N olsun.
+
+### 9.1 Compute
+
+Granül: fazın coord listesindeki tek 2×2 (`par_iter` üzerinde). Chunk-granül
+tek-chunk yağmurunu 1 işe indirir; 2×2 listesi `tick_half_chunk`'ı böler.
+
+`threads <= 1` → `iter` (rayon yok). `threads > 1` → `par_iter`. Boş liste
+(uyuyan dünya) hiçbir iş atmaz. Üretim `step` ek olarak `coords.len() < 256`
+ise seri kalır (KARAR S4-throttle); 1≡N testleri eşiği kapatır.
+
+`last_cells_visited += coords.len()` — kısmi sayaç toplamı değil, listenin
+kendisi; 1≡N.
+
+### 9.2 Birleştirme
+
+`BlockDelta` üretim sırası thread zamanlamasına göre değişir. Uygulanmadan
+önce `sort_by_key(|d| (d.y, d.x))`. Anahtar faz-içi blok köşesi; Margolus
+örtüşmezliği yüzünden benzersiz. Aynı anahtar kümesi + aynı sıralama ⇒
+uygulama sırası N'den bağımsız.
+
+S2 zaten yazma komütatifliğini kanıtladı; sabit sıra ek olarak `dirty_gen`
+ve uyandırma insert sırasını da kilitler (`awake_list` binary insert,
+küme aynı).
+
+### 9.3 Reaksiyon (Şüphe 4)
+
+Reaksiyon **faz disiplinine alınmadı**; Margolus bariyerinden sonra **seri**
+kalır: sıralı `awake_list` + asit tarama sırası (chunk içi y,x). HashSet
+yalnız dedup, iterasyon asit `Vec` üzerinde.
+
+Neden 1≡N bozulmaz: thread sayısı bu geçişe girmez. Aynı post-Margolus
+dünya + aynı asit sırası ⇒ aynı `react_acid_cell` (konumsal RNG). Gaz
+yaşlanması aynı argüman (bitplane, seri yazma).
+
+### 9.4 S1 kapıları
+
+Compute `&PixelWorld`; `wake_chunk_idx` yalnız yazma dalgasında. Chebyshev
+ve borrowed kanonik S2'deki gibi. Parallel yalnız salt-okur ziyaret.
+
+Ampirik: `tests/parallel_determinism.rs` — 1≡4, 600 tick, dikiş+kimya+gaz;
+VisitOrder dört thread altında.
+
