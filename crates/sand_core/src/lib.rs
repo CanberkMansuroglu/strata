@@ -10,6 +10,7 @@ mod color;
 mod material;
 mod reaction;
 mod rng;
+mod upload;
 mod world;
 
 pub use chunk::{Cell, Chunk, CHUNK_CELLS, CHUNK_SIZE, FLAG_MOVED, WORDS_PER_ROW};
@@ -22,6 +23,7 @@ pub use reaction::{
     lookup as lookup_reaction, ReactionRule, ACID_CONSUME_P, ACID_OIL_P, ACID_SAND_P, ACID_STONE_P,
 };
 pub use rng::positional_rand;
+pub use upload::ChunkUploadKind;
 pub use world::{
     ChunkMeta, DirtyRect, PixelWorld, BORDER_WAKE_PX, CHUNK_MASK, CHUNK_SHIFT, SLEEP_AFTER_TICKS,
     WORLD_CHUNKS_X, WORLD_CHUNKS_Y, WORLD_CHUNK_COUNT, WORLD_HEIGHT, WORLD_WIDTH,

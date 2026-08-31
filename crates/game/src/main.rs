@@ -10,8 +10,8 @@ use bevy::{
     window::{PrimaryWindow, WindowResolution},
 };
 use sand_core::{
-    ChunkMeta, MaterialId, PixelWorld, ACID, CHUNK_SIZE, EMPTY, OIL, SAND, SMOKE, STONE, WATER,
-    WORLD_CHUNKS_X, WORLD_CHUNKS_Y, WORLD_HEIGHT, WORLD_WIDTH,
+    ChunkUploadKind, MaterialId, PixelWorld, ACID, CHUNK_SIZE, EMPTY, OIL, SAND, SMOKE, STONE,
+    WATER, WORLD_CHUNKS_X, WORLD_CHUNKS_Y, WORLD_HEIGHT, WORLD_WIDTH,
 };
 use sand_sim::advance_timestep;
 use std::hint::black_box;
@@ -117,28 +117,8 @@ struct ChunkTextures {
     handles: Vec<Handle<Image>>,
     /// Chunk başına son yüklenen dirty_gen.
     last_dirty_gen: Vec<u32>,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct DirtyRect {
-    valid: bool,
-    min_x: u8,
-    min_y: u8,
-    max_x: u8,
-    max_y: u8,
-}
-
-impl From<&ChunkMeta> for DirtyRect {
-    fn from(m: &ChunkMeta) -> Self {
-        let d = m.dirty;
-        Self {
-            valid: d.valid,
-            min_x: d.min_x,
-            min_y: d.min_y,
-            max_x: d.max_x,
-            max_y: d.max_y,
-        }
-    }
+    /// Önceki karede görünür müydü — girişte tam blit (S1.1).
+    was_visible: Vec<bool>,
 }
 
 #[derive(Component)]
@@ -164,6 +144,7 @@ fn setup(
     }
     chunk_textures.handles = handles;
     chunk_textures.last_dirty_gen = vec![0; WORLD_CHUNKS_X * WORLD_CHUNKS_Y];
+    chunk_textures.was_visible = vec![false; WORLD_CHUNKS_X * WORLD_CHUNKS_Y];
 
     let canvas = make_render_target(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
     let canvas_handle = images.add(canvas);
@@ -409,18 +390,24 @@ fn upload_dirty_chunks(
     mut chunk_textures: ResMut<ChunkTextures>,
     mut images: ResMut<Assets<Image>>,
     mut timings: ResMut<FramePhaseTimings>,
+    mut guard_tick: Local<u32>,
 ) {
     let t0 = Instant::now();
     let (cx0, cx1, cy0, cy1) = visible_chunk_range(&cam);
+    let mut visible = Vec::with_capacity(16);
     for cy in cy0..=cy1 {
         for cx in cx0..=cx1 {
-            let idx = cy * WORLD_CHUNKS_X + cx;
+            visible.push((cx, cy));
+            let idx = PixelWorld::chunk_index(cx, cy);
+            let entered = !chunk_textures.was_visible[idx];
             let meta = world.0.chunk_meta(cx, cy);
-            let dirty = DirtyRect::from(meta);
-            if !dirty.valid {
-                continue;
-            }
-            if chunk_textures.last_dirty_gen[idx] == meta.dirty_gen {
+            let kind = ChunkUploadKind::decide(
+                entered,
+                meta.dirty,
+                meta.dirty_gen,
+                chunk_textures.last_dirty_gen[idx],
+            );
+            if kind.is_skip() {
                 continue;
             }
             let Some(mut image) = images.get_mut(&chunk_textures.handles[idx]) else {
@@ -429,17 +416,33 @@ fn upload_dirty_chunks(
             let Some(data) = image.data.as_mut() else {
                 continue;
             };
-            // KARAR: yalnızca dirty rect bölgesi CPU→GPU; tam-chunk upload kalktı.
-            world.0.chunk(cx, cy).write_rgba_rect_into_chunk(
-                dirty.min_x as usize,
-                dirty.min_y as usize,
-                dirty.max_x as usize,
-                dirty.max_y as usize,
-                data,
-            );
+            // KARAR S1.1: giriş → tam blit (`write_rgba_rect_into_chunk` Y-flip).
+            kind.blit(world.0.chunk(cx, cy), data);
             chunk_textures.last_dirty_gen[idx] = meta.dirty_gen;
         }
     }
+    chunk_textures.was_visible.fill(false);
+    for &(cx, cy) in &visible {
+        chunk_textures.was_visible[PixelWorld::chunk_index(cx, cy)] = true;
+    }
+
+    // INV-R: debug'da görünür chunk'larda round-robin tam karşılaştırma.
+    // 1 chunk / 8 kare ≈ 16k piksel; tüm görünür küme her karede ~10ms+ olurdu.
+    *guard_tick = guard_tick.wrapping_add(1);
+    #[cfg(debug_assertions)]
+    {
+        if (*guard_tick).is_multiple_of(8) && !visible.is_empty() {
+            let (cx, cy) = visible[(*guard_tick as usize / 8) % visible.len()];
+            let idx = PixelWorld::chunk_index(cx, cy);
+            if let Some(image) = images.get(&chunk_textures.handles[idx]) {
+                if let Some(data) = image.data.as_ref() {
+                    let n = world.0.chunk(cx, cy).rgba_mismatch_count(data);
+                    debug_assert_eq!(n, 0, "INV-R texture≠world chunk=({cx},{cy}) mismatches={n}");
+                }
+            }
+        }
+    }
+
     black_box(&chunk_textures.last_dirty_gen);
     timings.upload_ms = t0.elapsed().as_secs_f64() * 1000.0;
 }

@@ -248,6 +248,27 @@ impl Chunk {
         }
     }
 
+    /// GPU tamponu (Y-flip'li) ile hücre RGBA'sı kaç pikselde ayrılıyor.
+    pub fn rgba_mismatch_count(&self, chunk_buf: &[u8]) -> u32 {
+        debug_assert_eq!(chunk_buf.len(), CHUNK_CELLS * 4);
+        if chunk_buf.len() != CHUNK_CELLS * 4 {
+            return u32::MAX;
+        }
+        let mut n = 0u32;
+        for sim_y in 0..CHUNK_SIZE {
+            let tex_y = CHUNK_SIZE - 1 - sim_y;
+            for x in 0..CHUNK_SIZE {
+                let i = Self::index(x, sim_y);
+                let want = crate::color::cell_rgba(self.materials[i], self.color_var[i]);
+                let o = (tex_y * CHUNK_SIZE + x) * 4;
+                if chunk_buf[o..o + 4] != want {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     pub fn is_powder(&self, x: usize, y: usize) -> bool {
         MATERIALS.is_powder(self.material(x, y))
     }
@@ -291,5 +312,14 @@ mod tests {
         c.paint_disk(0, 0, 4, SAND, 1, 0);
         assert!(c.occupied_count() > 0);
         assert!(c.occupied_count() < 9 * 9);
+    }
+
+    #[test]
+    fn rgba_into_chunk_zero_mismatch() {
+        let mut c = Chunk::new();
+        c.set(10, 20, SAND, 7);
+        let mut buf = vec![0u8; CHUNK_CELLS * 4];
+        c.write_rgba_rect_into_chunk(0, 0, CHUNK_SIZE - 1, CHUNK_SIZE - 1, &mut buf);
+        assert_eq!(c.rgba_mismatch_count(&buf), 0);
     }
 }
