@@ -6,8 +6,12 @@
 #![forbid(unsafe_code)]
 
 mod rules;
+pub mod scenes;
 
-use crate::rules::{age_gases, apply_block_delta, apply_reactions, update_block, BlockDelta};
+use crate::rules::{
+    age_gases, apply_block_delta, apply_reactions, update_block, update_block_liquid_flow,
+    BlockDelta,
+};
 use rayon::prelude::*;
 use sand_core::{
     positional_rand, DirtyRect, PixelWorld, BORDER_WAKE_PX, CHUNK_SIZE, WORLD_CHUNKS_X,
@@ -104,6 +108,9 @@ fn simulate_display_frames(
 /// KARAR: faz sırası belgede yazıldığı gibi sabit — determinizm için değişmez.
 pub const PHASE_OFFSETS: [(usize, usize); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
 
+/// Ana fazlardan sonra yalnız-sıvı yatay akış turu sayısı (bkz. `rules::update_block_liquid_flow`).
+pub const LIQUID_FLOW_PASSES: u32 = 3;
+
 /// Faz-içi blok gezim sırası. Üretim `Spatial`; testler sıra bağımsızlığını kanıtlar.
 ///
 /// KARAR S2: compute tüm bloklarda bitmeden yazılmaz → sıra sonucu değiştirmez.
@@ -175,7 +182,7 @@ fn step_inner(world: &mut PixelWorld, order: VisitOrder, threads: usize, throttl
         let tick = world.tick;
         {
             let world_ref: &PixelWorld = world;
-            for_each_block_in_phase(world_ref, ox, oy, |wx, wy| coords.push((wx, wy)));
+            for_each_block_in_phase(world_ref, ox, oy, false, |wx, wy| coords.push((wx, wy)));
         }
         match order {
             VisitOrder::Spatial => {}
@@ -207,6 +214,43 @@ fn step_inner(world: &mut PixelWorld, order: VisitOrder, threads: usize, throttl
         deltas.sort_by_key(|d| (d.y, d.x));
         for d in deltas {
             apply_block_delta(world, d);
+        }
+    }
+
+    // Yalnız sıvı içeren chunk'lar; aynı faz düzeni ve birleştirme.
+    for pass in 0..LIQUID_FLOW_PASSES {
+        for &(ox, oy) in &PHASE_OFFSETS {
+            coords.clear();
+            let tick = world.tick;
+            {
+                let world_ref: &PixelWorld = world;
+                for_each_block_in_phase(world_ref, ox, oy, true, |wx, wy| coords.push((wx, wy)));
+            }
+            if coords.is_empty() {
+                continue;
+            }
+            world.last_cells_visited += coords.len() as u64;
+            const PAR_MIN_BLOCKS: usize = 256;
+            let parallel = want_parallel && (!throttle || coords.len() >= PAR_MIN_BLOCKS);
+            let mut deltas: Vec<BlockDelta> = if parallel {
+                coords
+                    .par_iter()
+                    .filter_map(|&(wx, wy)| {
+                        update_block_liquid_flow(world, wx, wy, seed, tick, pass)
+                    })
+                    .collect()
+            } else {
+                coords
+                    .iter()
+                    .filter_map(|&(wx, wy)| {
+                        update_block_liquid_flow(world, wx, wy, seed, tick, pass)
+                    })
+                    .collect()
+            };
+            deltas.sort_by_key(|d| (d.y, d.x));
+            for d in deltas {
+                apply_block_delta(world, d);
+            }
         }
     }
 
@@ -358,10 +402,12 @@ fn span_has_actor_at_block(
     row_has_actor_in_span(world, cx, cy, local_y, x0, max_x)
 }
 
+/// `liquid_only`: sıvı akış turları için — sıvısız chunk ve sıvı/gazsız satır çifti atlanır.
 fn for_each_block_in_phase(
     world: &PixelWorld,
     ox: usize,
     oy: usize,
+    liquid_only: bool,
     mut visit: impl FnMut(i32, i32),
 ) {
     // KARAR S2-wake: uyanık kümesi compute sırasında donmuş (yazı yok).
@@ -372,17 +418,18 @@ fn for_each_block_in_phase(
         let cx = idx % WORLD_CHUNKS_X;
         let cy = idx / WORLD_CHUNKS_X;
         let meta = world.chunk_meta(cx, cy);
-        if !meta.awake {
+        if !meta.awake || (liquid_only && meta.liquid_cells == 0) {
             continue;
         }
         if meta.dirty.valid {
             let rect = expand_dirty_for_seams(world, cx, cy, meta.dirty.block_aligned_expanded());
-            for_each_owned_block(world, cx, cy, &rect, ox, oy, &mut visit);
+            for_each_owned_block(world, cx, cy, &rect, ox, oy, liquid_only, &mut visit);
         }
         for_each_borrowed_block(world, cx, cy, ox, oy, &mut visit);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn for_each_owned_block(
     world: &PixelWorld,
     cx: usize,
@@ -390,6 +437,7 @@ fn for_each_owned_block(
     rect: &DirtyRect,
     ox: usize,
     oy: usize,
+    liquid_only: bool,
     visit: &mut impl FnMut(i32, i32),
 ) {
     let base_x = cx * CHUNK_SIZE;
@@ -407,6 +455,15 @@ fn for_each_owned_block(
         let top_y = y + 1;
         let wy = base_y + y;
         let chunk = world.chunk(cx, cy);
+        // Üst satır komşu chunk'taysa atlama yok (dikişte sıvı kaçmasın).
+        if liquid_only
+            && top_y < CHUNK_SIZE
+            && !chunk.row_has_fluid(y)
+            && !chunk.row_has_fluid(top_y)
+        {
+            y += 2;
+            continue;
+        }
         // KARAR S3-skip-full: iki satır u64::MAX occupied ve sıvı/gaz yok →
         // yalnız kum+taş, boş yok, yoğunluk-swap yok (tek toz). Anayasa §3.
         if top_y < CHUNK_SIZE
@@ -621,9 +678,119 @@ fn assert_sleep_invariants(world: &PixelWorld) {
 mod tests {
     use super::{simulate_display_seconds, simulate_until_ticks, step};
     use sand_core::{
-        PixelWorld, ACID, CHUNK_SIZE, OIL, SAND, SMOKE, SMOKE_LIFETIME, STONE, WATER,
-        WORLD_CHUNKS_X,
+        PixelWorld, ACID, CHUNK_SIZE, FIRE, ICE, LAVA, OIL, SAND, SMOKE, SMOKE_LIFETIME, STEAM,
+        STONE, WATER, WOOD, WORLD_CHUNKS_X,
     };
+
+    fn solid_rect(
+        w: &mut PixelWorld,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        id: sand_core::MaterialId,
+    ) {
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                w.set(x, y, id, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn fire_burns_wood_to_smoke() {
+        let mut w = PixelWorld::new(0xF1E);
+        solid_rect(&mut w, 30, 10, 50, 30, WOOD);
+        let wood0 = count_id(&w, WOOD);
+        w.paint_disk(40, 30, 3, FIRE); // fırça odunun üst kenarına
+        let mut smoke_seen = false;
+        for _ in 0..1500 {
+            step(&mut w);
+            smoke_seen |= count_id(&w, SMOKE) > 0;
+        }
+        assert!(
+            count_id(&w, WOOD) < wood0 / 10,
+            "odun yanıp bitmeli: {}",
+            count_id(&w, WOOD)
+        );
+        assert!(smoke_seen, "ateş ölünce duman bırakmalı");
+    }
+
+    #[test]
+    fn lava_meets_water_makes_stone_and_steam() {
+        let mut w = PixelWorld::new(0x1A7A);
+        stone_basin(&mut w, 20, 8, 80, 50);
+        solid_rect(&mut w, 21, 9, 79, 20, WATER);
+        let mut steam_seen = false;
+        for t in 0..400 {
+            if t < 40 {
+                w.paint_disk(50, 45, 2, LAVA);
+            }
+            step(&mut w);
+            steam_seen |= count_id(&w, STEAM) > 0;
+        }
+        assert!(steam_seen, "lav suya değince buhar çıkmalı");
+        // Taban 61 taş + duvarlar; yeni taş oluşmalı.
+        assert!(count_id(&w, STONE) > 61 + 2 * 43, "lav suyla taşa dönmeli");
+    }
+
+    #[test]
+    fn steam_condenses_into_rain() {
+        let mut w = PixelWorld::new(0x57EA);
+        stone_basin(&mut w, 20, 8, 100, 120);
+        solid_rect(&mut w, 21, 100, 99, 119, STONE); // tavan
+        w.paint_disk(60, 40, 8, STEAM);
+        assert!(count_id(&w, STEAM) > 100);
+        for _ in 0..(u32::from(sand_core::STEAM_LIFETIME) + 120) {
+            step(&mut w);
+        }
+        assert_eq!(count_id(&w, STEAM), 0, "buhar ömrünü bitirmeli");
+        assert!(
+            count_id(&w, WATER) > 20,
+            "bir kısmı yoğuşup su olmalı: {}",
+            count_id(&w, WATER)
+        );
+    }
+
+    #[test]
+    fn lava_melts_ice() {
+        let mut w = PixelWorld::new(0x1CE);
+        stone_basin(&mut w, 20, 8, 80, 50);
+        solid_rect(&mut w, 40, 9, 60, 14, ICE);
+        let ice0 = count_id(&w, ICE);
+        for t in 0..400 {
+            if t < 30 {
+                w.paint_disk(50, 30, 2, LAVA);
+            }
+            step(&mut w);
+        }
+        assert!(count_id(&w, ICE) < ice0, "lav buzu eritmeli");
+    }
+
+    #[test]
+    fn new_materials_deterministic_and_thread_independent() {
+        fn scripted(threads: usize) -> PixelWorld {
+            let mut w = PixelWorld::test_scene(0xF1A3);
+            let seam = CHUNK_SIZE as i32;
+            for t in 0..500u32 {
+                match t {
+                    5 => w.paint_disk(seam, 140, 6, WOOD),
+                    10 => w.paint_disk(seam + 2, 150, 3, FIRE),
+                    20 => w.paint_disk(seam - 20, 110, 4, WATER),
+                    30 => w.paint_disk(seam - 18, 125, 3, LAVA),
+                    50 => w.paint_disk(seam + 30, 60, 4, ICE),
+                    60 => w.paint_disk(seam + 30, 75, 3, LAVA),
+                    90 => w.paint_disk(seam, 90, 4, STEAM),
+                    _ => {}
+                }
+                super::step_with_order_threads(&mut w, super::VisitOrder::Spatial, threads);
+            }
+            w
+        }
+        let a = scripted(1);
+        assert_eq!(a, scripted(1), "aynı tohum aynı dünya");
+        assert_eq!(a, scripted(4), "1 thread ≡ 4 thread");
+    }
 
     #[test]
     fn single_grain_falls_one_cell_per_tick() {
@@ -1179,6 +1346,69 @@ mod tests {
             step(&mut w);
         }
         w
+    }
+
+    /// Geniş havuz: her iç sütunda su var mı ve yüzey yükseklikleri arası fark.
+    fn full_surface_span(w: &PixelWorld, x0: i32, x1: i32, y0: i32, y1: i32) -> Option<i32> {
+        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+        for x in x0 + 1..x1 {
+            let top = (y0..=y1).rev().find(|&y| w.material(x, y) == WATER)?;
+            lo = lo.min(top);
+            hi = hi.max(top);
+        }
+        Some(hi - lo)
+    }
+
+    /// Baraj yıkılması: 240 px'lik havuzun bir köşesine yığılmış su.
+    fn dam_break_world() -> PixelWorld {
+        let mut w = PixelWorld::new(0xDA4);
+        stone_basin(&mut w, 8, 8, 248, 120);
+        for x in 9..70 {
+            for y in 9..61 {
+                w.set(x, y, WATER, 0);
+            }
+        }
+        w
+    }
+
+    /// İlk düz an (yüzey farkı ≤ 2) kaçıncı tick'te geliyor; `limit` içinde gelmezse None.
+    fn ticks_until_flat(w: &mut PixelWorld, limit: u32) -> Option<u32> {
+        for t in 0..limit {
+            step(w);
+            if t % 20 == 0 && full_surface_span(w, 8, 248, 8, 120).is_some_and(|d| d <= 2) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    /// Baraj yıkılması 240 px'lik havuzda düzleşmeli ve düz olmadan uyumamalı.
+    /// Eskiden: rastgele yürüyüşle 2700 tick'te fark 5 px iken chunk'lar uyuyor,
+    /// su o eğimle donuyordu.
+    #[test]
+    fn dam_break_flattens_before_sleeping() {
+        let mut w = dam_break_world();
+        let flat_at = ticks_until_flat(&mut w, 2400);
+        assert!(
+            flat_at.is_some(),
+            "240 px havuz 2400 tick'te (40 sn) düzleşmeli"
+        );
+        for _ in 0..600 {
+            step(&mut w);
+        }
+        let span = full_surface_span(&w, 8, 248, 8, 120);
+        assert!(
+            span.is_some_and(|d| d <= 2),
+            "uyuduktan sonra da düz kalmalı: {span:?}"
+        );
+        assert_eq!(w.awake_chunk_count(), 0, "düzleşmiş göl uyumalı");
+    }
+
+    #[test]
+    #[ignore = "ölçüm: cargo test --release -p sand_sim dam_break_measure -- --ignored --nocapture"]
+    fn dam_break_measure() {
+        let mut w = dam_break_world();
+        println!("düzleşme: {:?} tick", ticks_until_flat(&mut w, 20_000));
     }
 
     #[test]

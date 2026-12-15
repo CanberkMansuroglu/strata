@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use sand_core::{
-    lookup_reaction, positional_rand, Cell, PixelWorld, ACID, BORDER_WAKE_PX, CHUNK_SIZE, EMPTY,
-    MATERIALS, SMOKE_LIFETIME, WORLD_CHUNKS_X, WORLD_CHUNKS_Y,
+    is_reactant, lookup_reaction, positional_rand, reaction_spent, Cell, PixelWorld,
+    BORDER_WAKE_PX, CHUNK_SIZE, MATERIALS, WORLD_CHUNKS_X, WORLD_CHUNKS_Y,
 };
 
 /// 2×2 çıktısı; yazma dalgası bitmeden canlı ızgaraya girmez.
@@ -138,9 +138,9 @@ pub(crate) fn update_block(
             && d.material.is_empty()
             && out_d.material.is_empty()
             && !d_done
-            && should_take_diagonal(world, x, y, true, seed, tick)
+            && should_take_diagonal(world, x, y, true, seed, tick, out_a)
         {
-            out_d = out_a.with_moved();
+            out_d = flowed(out_a.with_moved(), true);
             out_a = Cell::EMPTY;
             a_done = true;
             d_done = true;
@@ -151,9 +151,9 @@ pub(crate) fn update_block(
             && c.material.is_empty()
             && out_c.material.is_empty()
             && !c_done
-            && should_take_diagonal(world, x + 1, y, false, seed, tick)
+            && should_take_diagonal(world, x + 1, y, false, seed, tick, out_b)
         {
-            out_c = out_b.with_moved();
+            out_c = flowed(out_b.with_moved(), false);
             out_b = Cell::EMPTY;
             b_done = true;
             c_done = true;
@@ -199,8 +199,24 @@ pub(crate) fn update_block(
 
     // --- 5. Gaz: ters yerçekimi, çapraz-yukarı, tavanda yanal ---
     if any_gas {
-        try_gas_rise(&mut out_a, &mut out_c, &mut a_done, &mut c_done, a, c);
-        try_gas_rise(&mut out_b, &mut out_d, &mut b_done, &mut d_done, b, d);
+        try_gas_rise(
+            &mut out_a,
+            &mut out_c,
+            &mut a_done,
+            &mut c_done,
+            a,
+            c,
+            (seed, x, y, tick),
+        );
+        try_gas_rise(
+            &mut out_b,
+            &mut out_d,
+            &mut b_done,
+            &mut d_done,
+            b,
+            d,
+            (seed, x + 1, y, tick),
+        );
         // Çapraz yukarı: C→B, D→A
         if !c_done
             && MATERIALS.is_gas(out_c.material)
@@ -209,6 +225,7 @@ pub(crate) fn update_block(
             && out_b.material.is_empty()
             && !b_done
             && should_take_diagonal_up(world, x, y + 1, true, seed, tick)
+            && rises(out_c, seed, x, y, tick)
         {
             out_b = out_c.with_moved();
             out_c = Cell::EMPTY;
@@ -221,6 +238,7 @@ pub(crate) fn update_block(
             && out_a.material.is_empty()
             && !a_done
             && should_take_diagonal_up(world, x + 1, y + 1, false, seed, tick)
+            && rises(out_d, seed, x + 1, y, tick)
         {
             out_a = out_d.with_moved();
             out_d = Cell::EMPTY;
@@ -257,6 +275,77 @@ pub(crate) fn update_block(
     })
 }
 
+/// Sıvı akış alt-adımı: yalnız yatay sıvı kayması, ana 4 fazdan sonra.
+///
+/// KARAR (sıvı alt-adımları, anayasa §4.6): Margolus'ta sıvı tick başına
+/// 1 px yana kayıyordu; taşıma yalnız yüzey filminden aktığı için baraj
+/// yıkılması gibi akışlar çok yavaştı (240 px havuz ~50 sn). Çok hücreli
+/// sıçrama yerine, aynı faz düzeniyle (donmuş dünya → delta → (y,x) sıralı
+/// yazım) yalnız-sıvı ek turlar: sıvı tick başına `1 + LIQUID_FLOW_PASSES` px
+/// yayılır (Noita dispersion'ının blok-CA karşılığı). `FLAG_MOVED` latch'i bu
+/// turlarda yok sayılır (yalnız sıvı↔boş kayması; toz/gaz/katıya dokunulmaz).
+/// Yazımlar ilerlemesiz: düz göl yine uyur. 1≡N korunur (aynı birleştirme).
+pub(crate) fn update_block_liquid_flow(
+    world: &PixelWorld,
+    x: i32,
+    y: i32,
+    seed: u64,
+    tick: u32,
+    pass: u32,
+) -> Option<BlockDelta> {
+    let a = world.cell(x, y + 1);
+    let b = world.cell(x + 1, y + 1);
+    let c = world.cell(x, y);
+    let d = world.cell(x + 1, y);
+    if !(MATERIALS.is_liquid(a.material)
+        || MATERIALS.is_liquid(b.material)
+        || MATERIALS.is_liquid(c.material)
+        || MATERIALS.is_liquid(d.material))
+    {
+        return None;
+    }
+    // Her tur kendi zarını atar (aynı tick içinde aynı kararın tekrarı olmasın).
+    let salt = tick.wrapping_add(0x9E37_79B9u32.wrapping_mul(pass + 1));
+    let (mut out_a, mut out_b, mut out_c, mut out_d) = (a, b, c, d);
+    let (mut a_done, mut b_done, mut c_done, mut d_done) = (false, false, false, false);
+    try_liquid_horizontal_top(
+        world,
+        x,
+        y,
+        seed,
+        salt,
+        &mut out_a,
+        &mut out_b,
+        &mut a_done,
+        &mut b_done,
+        c,
+        d,
+    );
+    try_liquid_horizontal_bottom(
+        world,
+        x,
+        y,
+        seed,
+        salt,
+        &mut out_c,
+        &mut out_d,
+        &mut c_done,
+        &mut d_done,
+    );
+    if out_a == a && out_b == b && out_c == c && out_d == d {
+        return None;
+    }
+    Some(BlockDelta {
+        x,
+        y,
+        a: out_a,
+        b: out_b,
+        c: out_c,
+        d: out_d,
+        progress: false,
+    })
+}
+
 fn try_density_swap(
     out_top: &mut Cell,
     out_bot: &mut Cell,
@@ -280,6 +369,14 @@ fn try_density_swap(
     *bot_done = true;
 }
 
+/// Gaz bu tick yükselmeye istekli mi. 255 = her tick (zar yok; duman/buhar
+/// eskisiyle bit-bit aynı). Ateş düşük: yanan şeyin üstünde oyalanır.
+fn rises(cell: Cell, seed: u64, x: i32, y: i32, tick: u32) -> bool {
+    let rise = MATERIALS.rise(cell.material);
+    rise == 255 || ((positional_rand(seed, x, y, tick.wrapping_add(0x0F1E)) >> 8) as u8) < rise
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_gas_rise(
     out_top: &mut Cell,
     out_bot: &mut Cell,
@@ -287,11 +384,15 @@ fn try_gas_rise(
     bot_done: &mut bool,
     top: Cell,
     bot: Cell,
+    (seed, x, y, tick): (u64, i32, i32, u32),
 ) {
     if *top_done || *bot_done {
         return;
     }
     if !MATERIALS.is_gas(bot.material) || !top.material.is_empty() {
+        return;
+    }
+    if !rises(bot, seed, x, y, tick) {
         return;
     }
     *out_top = bot.with_moved();
@@ -326,9 +427,9 @@ fn try_liquid_horizontal_top(
         && supported_a
         && diag_blocked_a
         && dispersion_hits(seed, x, y + 1, tick, MATERIALS.dispersion(out_a.material))
-        && should_take_horizontal(world, x, y + 1, true, seed, tick)
+        && should_take_horizontal(world, x, y + 1, true, seed, tick, *out_a)
     {
-        *out_b = out_a.with_moved();
+        *out_b = flowed_h(out_a.with_moved(), true, seed, x + 1, y + 1, tick);
         *out_a = Cell::EMPTY;
         *a_done = true;
         *b_done = true;
@@ -347,9 +448,9 @@ fn try_liquid_horizontal_top(
             tick,
             MATERIALS.dispersion(out_b.material),
         )
-        && should_take_horizontal(world, x + 1, y + 1, false, seed, tick)
+        && should_take_horizontal(world, x + 1, y + 1, false, seed, tick, *out_b)
     {
-        *out_a = out_b.with_moved();
+        *out_a = flowed_h(out_b.with_moved(), false, seed, x, y + 1, tick);
         *out_b = Cell::EMPTY;
         *a_done = true;
         *b_done = true;
@@ -378,9 +479,9 @@ fn try_liquid_horizontal_bottom(
         && below_c_full
         && below_d_full
         && dispersion_hits(seed, x, y, tick, MATERIALS.dispersion(out_c.material))
-        && should_take_horizontal(world, x, y, true, seed, tick)
+        && should_take_horizontal(world, x, y, true, seed, tick, *out_c)
     {
-        *out_d = out_c.with_moved();
+        *out_d = flowed_h(out_c.with_moved(), true, seed, x + 1, y, tick);
         *out_c = Cell::EMPTY;
         *c_done = true;
         *d_done = true;
@@ -393,9 +494,9 @@ fn try_liquid_horizontal_bottom(
         && below_d_full
         && below_c_full
         && dispersion_hits(seed, x + 1, y, tick, MATERIALS.dispersion(out_d.material))
-        && should_take_horizontal(world, x + 1, y, false, seed, tick)
+        && should_take_horizontal(world, x + 1, y, false, seed, tick, *out_d)
     {
-        *out_c = out_d.with_moved();
+        *out_c = flowed_h(out_d.with_moved(), false, seed, x, y, tick);
         *out_d = Cell::EMPTY;
         *c_done = true;
         *d_done = true;
@@ -425,7 +526,7 @@ fn try_gas_ceiling_horizontal(
         && blocked_up_c
         && blocked_up_d
         && dispersion_hits(seed, x, y, tick, MATERIALS.dispersion(out_c.material))
-        && should_take_horizontal(world, x, y, true, seed, tick)
+        && should_take_horizontal(world, x, y, true, seed, tick, *out_c)
     {
         *out_d = out_c.with_moved();
         *out_c = Cell::EMPTY;
@@ -440,7 +541,7 @@ fn try_gas_ceiling_horizontal(
         && blocked_up_d
         && blocked_up_c
         && dispersion_hits(seed, x + 1, y, tick, MATERIALS.dispersion(out_d.material))
-        && should_take_horizontal(world, x + 1, y, false, seed, tick)
+        && should_take_horizontal(world, x + 1, y, false, seed, tick, *out_d)
     {
         *out_c = out_d.with_moved();
         *out_d = Cell::EMPTY;
@@ -465,6 +566,46 @@ fn dispersion_hits(seed: u64, x: i32, y: i32, tick: u32, rate: u8) -> bool {
     (positional_rand(seed, x, y, tick) >> 8) as u8 <= rate
 }
 
+/// Sıvı hareketinde akış yönünü hücreye yaz (toz/gaz yön taşımaz).
+fn flowed(cell: Cell, right: bool) -> Cell {
+    if MATERIALS.is_liquid(cell.material) {
+        cell.with_flow_dir(right)
+    } else {
+        cell
+    }
+}
+
+/// Yatay kaymada sürtünme: 1/`FLOW_FRICTION` olasılıkla akış yönü düşer.
+///
+/// KARAR (sıvı sürtünmesi): momentumlu yüzey hücresi düz gölde duvardan duvara
+/// sonsuza dek gidip geliyordu; komşu chunk'lar dikişten birbirini uyandırıp
+/// göl hiç uyumuyordu. Yönsüz ve iki yanı açık tek hücre yerinde durur
+/// (`should_take_horizontal`); itilen (bir yanı dolu) hücre hep kayar.
+const FLOW_FRICTION: u16 = 48;
+
+fn flowed_h(cell: Cell, right: bool, seed: u64, x: i32, y: i32, tick: u32) -> Cell {
+    if !MATERIALS.is_liquid(cell.material) {
+        return cell;
+    }
+    let roll = positional_rand(seed, x, y, tick.wrapping_add(0x00F1_C710)) as u16;
+    if roll.is_multiple_of(FLOW_FRICTION) {
+        let mut c = cell;
+        c.flags &= !(sand_core::FLAG_DIR_SET | sand_core::FLAG_DIR_RIGHT);
+        c
+    } else {
+        cell.with_flow_dir(right)
+    }
+}
+
+/// Çapraz düşmede iki yön de açıkken: kayıtlı yön varsa ona uy, yoksa `None` (zar).
+fn momentum_choice(mover: Cell, going_right: bool) -> Option<bool> {
+    if !MATERIALS.is_liquid(mover.material) {
+        return None;
+    }
+    mover.flow_dir().map(|right| right == going_right)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn should_take_diagonal(
     world: &PixelWorld,
     grain_x: i32,
@@ -472,12 +613,16 @@ fn should_take_diagonal(
     from_a: bool,
     seed: u64,
     tick: u32,
+    mover: Cell,
 ) -> bool {
     let other_x = if from_a { grain_x - 1 } else { grain_x + 1 };
     let other_empty =
         PixelWorld::in_bounds(other_x, bottom_y) && world.material(other_x, bottom_y).is_empty();
     if !other_empty {
         return true;
+    }
+    if let Some(take) = momentum_choice(mover, from_a) {
+        return take;
     }
     let prefer_right = positional_rand(seed, grain_x, bottom_y + 1, tick) & 1 == 0;
     if from_a {
@@ -509,6 +654,7 @@ fn should_take_diagonal_up(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn should_take_horizontal(
     world: &PixelWorld,
     cell_x: i32,
@@ -516,12 +662,17 @@ fn should_take_horizontal(
     going_right: bool,
     seed: u64,
     tick: u32,
+    mover: Cell,
 ) -> bool {
     let other_x = if going_right { cell_x - 1 } else { cell_x + 1 };
     let other_empty =
         PixelWorld::in_bounds(other_x, cell_y) && world.material(other_x, cell_y).is_empty();
     if !other_empty {
         return true;
+    }
+    if MATERIALS.is_liquid(mover.material) {
+        // İki yan açık: momentum varsa ona uy, yoksa itilmeyen tek hücre durur.
+        return mover.flow_dir() == Some(going_right);
     }
     let prefer_right = positional_rand(seed, cell_x, cell_y, tick.wrapping_add(0x51DE)) & 1 == 0;
     if going_right {
@@ -557,25 +708,27 @@ pub(crate) fn apply_reactions(world: &mut PixelWorld) {
         if !meta.awake || !meta.dirty.valid {
             continue;
         }
-        let mut acids = Vec::new();
-        if meta.liquid_cells > 0 {
+        let mut reactants = Vec::new();
+        // Tepkenler: asit/lav sıvı, ateş gaz — ikisi de yoksa tarama yok.
+        if meta.liquid_cells > 0 || meta.gas_cells > 0 {
             let rect = meta.dirty.block_aligned_expanded();
-            collect_acids_world(world, cx, cy, rect, &mut acids);
+            collect_reactants_world(world, cx, cy, rect, &mut reactants);
         }
-        collect_sleeping_neighbor_border_acids(world, cx, cy, &mut acids);
-        for (wx, wy) in acids {
-            if world.material(wx, wy) != ACID {
+        collect_sleeping_neighbor_border_reactants(world, cx, cy, &mut reactants);
+        for (wx, wy) in reactants {
+            let id = world.material(wx, wy);
+            if !is_reactant(id) {
                 continue;
             }
             if !reacted.insert((wx, wy)) {
                 continue;
             }
-            react_acid_cell(world, wx, wy, seed, tick);
+            react_cell(world, wx, wy, id, seed, tick);
         }
     }
 }
 
-fn collect_acids_world(
+fn collect_reactants_world(
     world: &PixelWorld,
     cx: usize,
     cy: usize,
@@ -587,14 +740,14 @@ fn collect_acids_world(
     let base_y = cy * CHUNK_SIZE;
     for ly in rect.min_y as usize..=rect.max_y as usize {
         for lx in rect.min_x as usize..=rect.max_x as usize {
-            if chunk.material(lx, ly) == ACID {
+            if is_reactant(chunk.material(lx, ly)) {
                 acids.push(((base_x + lx) as i32, (base_y + ly) as i32));
             }
         }
     }
 }
 
-fn collect_sleeping_neighbor_border_acids(
+fn collect_sleeping_neighbor_border_reactants(
     world: &PixelWorld,
     cx: usize,
     cy: usize,
@@ -606,7 +759,8 @@ fn collect_sleeping_neighbor_border_acids(
         if world.chunk_meta(ncx, ncy).awake {
             return;
         }
-        if world.chunk_meta(ncx, ncy).liquid_cells == 0 {
+        let nm = world.chunk_meta(ncx, ncy);
+        if nm.liquid_cells == 0 && nm.gas_cells == 0 {
             return;
         }
         let chunk = world.chunk(ncx, ncy);
@@ -614,7 +768,7 @@ fn collect_sleeping_neighbor_border_acids(
         let base_y = ncy * CHUNK_SIZE;
         for ly in y0..=y1.min(last) {
             for lx in x0..=x1.min(last) {
-                if chunk.material(lx, ly) == ACID {
+                if is_reactant(chunk.material(lx, ly)) {
                     acids.push(((base_x + lx) as i32, (base_y + ly) as i32));
                 }
             }
@@ -646,12 +800,19 @@ fn collect_sleeping_neighbor_border_acids(
     }
 }
 
-fn react_acid_cell(world: &mut PixelWorld, ax: i32, ay: i32, seed: u64, tick: u32) {
+fn react_cell(
+    world: &mut PixelWorld,
+    ax: i32,
+    ay: i32,
+    reactant: sand_core::MaterialId,
+    seed: u64,
+    tick: u32,
+) {
     for (i, &(dx, dy)) in REACT_DIRS.iter().enumerate() {
         let nx = ax + dx;
         let ny = ay + dy;
         let other = world.cell(nx, ny);
-        let Some((rule, _)) = lookup_reaction(ACID, other.material) else {
+        let Some((rule, true)) = lookup_reaction(reactant, other.material) else {
             continue;
         };
         world.keep_awake_no_dirty(ax, ay);
@@ -660,15 +821,21 @@ fn react_acid_cell(world: &mut PixelWorld, ax: i32, ay: i32, seed: u64, tick: u3
         if roll >= rule.probability {
             continue;
         }
-        let mut result_acid = rule.result_acid;
+        let mut result_reactant = rule.result_reactant;
         let result_other = rule.result_other;
-        if result_acid == ACID {
-            let consume = positional_rand(seed, ax, ay, tick.wrapping_add(0x00A0_1DE5)) as u8;
-            if consume < sand_core::ACID_CONSUME_P {
-                result_acid = EMPTY;
+        if result_reactant == reactant {
+            if let Some((p, into)) = reaction_spent(reactant) {
+                let consume = positional_rand(seed, ax, ay, tick.wrapping_add(0x00A0_1DE5)) as u8;
+                if consume < p {
+                    result_reactant = into;
+                }
             }
         }
-        world.set_cell(ax, ay, cell_from_reaction(result_acid, seed, ax, ay, tick));
+        world.set_cell(
+            ax,
+            ay,
+            cell_from_reaction(result_reactant, seed, ax, ay, tick),
+        );
         world.set_cell(nx, ny, cell_from_reaction(result_other, seed, nx, ny, tick));
         return;
     }
@@ -679,7 +846,7 @@ fn cell_from_reaction(id: sand_core::MaterialId, seed: u64, x: i32, y: i32, tick
         return Cell::EMPTY;
     }
     let color_var = if MATERIALS.is_gas(id) {
-        SMOKE_LIFETIME
+        MATERIALS.lifetime(id)
     } else {
         positional_rand(seed, x, y, tick) as u8
     };
@@ -724,7 +891,17 @@ pub(crate) fn age_gases(world: &mut PixelWorld) {
                         let wx = (base_x + lx) as i32;
                         let wy = (base_y + ly) as i32;
                         if cell.color_var <= 1 {
-                            updates.push((wx, wy, Cell::EMPTY));
+                            // KARAR (gaz ölümü): ömür bitince `death_p` zarıyla
+                            // ölüm ürünü (ateş → duman, buhar → su/yağmur), yoksa boş.
+                            let def = MATERIALS.get(cell.material);
+                            let roll =
+                                positional_rand(world.seed, wx, wy, world.tick ^ 0xDEAD) as u8;
+                            let next = if !def.death.is_empty() && roll < def.death_p {
+                                cell_from_reaction(def.death, world.seed, wx, wy, world.tick)
+                            } else {
+                                Cell::EMPTY
+                            };
+                            updates.push((wx, wy, next));
                         } else {
                             updates.push((
                                 wx,

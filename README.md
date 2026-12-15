@@ -1,12 +1,28 @@
 # strata
 
-2D pixel-art falling-sand motoru (Noita ailesi), Rust ile. Kum, taş, su, yağ, asit ve duman hücre hücre simüle edilir; asit taşı, kumu ve yağı eritip duman çıkarır. Dünya 128×128'lik chunk'lara bölünür, hareketsiz chunk'lar uyur ve hiç iş yapmaz. Aynı tohum her zaman aynı dünyayı verir. Oyun tarafı Bevy ile çizilir.
+2D pixel-art falling-sand motoru (Noita ailesi), Rust ile. Dünya hücre hücre simüle edilir: kum yığılır, su ve yağ akıp düzleşir, ateş odunu yakar, lav suya değince taşa döner, buhar yükselip yağmur olarak geri yağar. Dünya 128×128'lik chunk'lara bölünür; hareket bitince chunk'lar uyur ve hiç iş yapmaz. Aynı tohum her zaman aynı dünyayı verir, thread sayısı sonucu değiştirmez. Oyun tarafı Bevy ile çizilir; motor ayrıca WebAssembly'ye derlenip tarayıcıda çalışır.
 
-![Taş çanağa kum, su ve yağ dökülüyor, eğik rampada kum yığılıyor, asit taş sütunu eritip duman çıkarıyor](docs/strata.gif)
+![Üç sahne: bir göle su dökülüp düzleşiyor, orman yangını ağaçtan ağaca yayılıyor, volkandan taşan lav göle inip buhar çıkarıyor](docs/strata.gif)
 
-<sub>Gerçek simülasyon çıktısı: `cargo run --release -p sand_sim --example kayit` ile pencere açmadan kaydedildi; oyundakiyle aynı motor ve aynı renkler. 1,5 kat hızlı oynatılıyor.</sub>
+<sub>Gerçek simülasyon çıktısı: `cargo run --release -p sand_sim --example kayit` ile pencere açmadan kaydedildi; oyundakiyle aynı motor ve renkler. Sahneler `sand_sim::scenes`'tan.</sub>
 
-Tek thread'de, yarım chunk'ı dolduran düşen kum için bir tick yaklaşık 41 µs sürüyor; 60 Hz'in 16,6 ms'lik bütçesinin çok altında. Ölçümler aşağıda.
+## Materyaller
+
+| Materyal | Davranış | Tepkime |
+|---|---|---|
+| Kum | Düşer, 45°'lik yığın yapar; sudan ağırdır, batar | Asitte erir |
+| Taş | Sabit | Asit yavaşça eritir (duman çıkar) |
+| Su | Akar, momentumla yayılıp düzleşir | Ateşi söndürür (buhar olur); lav onu taşa çevirir |
+| Yağ | Sudan hafif, üstünde katman olur | Ateş ve lav tutuşturur; asitle dumana döner |
+| Asit | Su gibi akar | Taş, kum, odun, yağ ve buzu eritir; zamanla tükenir |
+| Duman | Yükselir, tavanda yayılır, söner | |
+| Odun | Sabit | Ateş ve lavla yanar, asitte erir |
+| Ateş | Yanan şeyin üstünde titreşerek yükselir, kısa ömürlü; ölünce çoğu dumana döner | Odun ve yağı tutuşturur, buzu eritir |
+| Lav | Ağır ve ağır akan sıvı | Suyla taş + buhar; odun ve yağı tutuşturur, buzu eritir; bazen soğuyup taşa döner |
+| Buhar | Yükselir; ömrü bitince bir kısmı yoğuşup yağmur olur | |
+| Buz | Sabit | Ateşte, lavda ve asitte su olur |
+
+Tepkimeler veri tablosunda durur ([`crates/sand_core/src/reaction.rs`](crates/sand_core/src/reaction.rs)): yeni bir tepkime bir satırdır.
 
 ## İndir
 
@@ -25,25 +41,40 @@ macOS ve Windows'ta ek bir şey gerekmez.
 
 ## Dene
 
+**Tarayıcıda:** [canberkmansuroglu.github.io/strata](https://canberkmansuroglu.github.io/strata/). Kurulum gerekmez; motorun kendisi WebAssembly olarak çalışır. Kendin üretmek için:
+
+```bash
+rustup target add wasm32-unknown-unknown
+tools/web.sh          # → out/web/index.html (wasm içine gömülü tek dosya)
+```
+
+**Masaüstünde:**
+
 ```bash
 cargo run --release -p game
 ```
 
-- **WASD / ok tuşları:** kamera (300 px/sn)
-- **1..6:** Sand, Stone, Water, Oil, Acid, Smoke
-- Sol tık: seçili materyal
-- Sağ tık: taş (kısayol)
-- Orta tık veya Shift+sol: silgi
-- Pencere başlığı: FPS · seçili materyal · uyanık/toplam chunk · tick başına gezilen hücre
-- Varsayılan kamerada taş çanak (su/yağ deneyi)
-- Pencereyi boyutlandırınca dünya 640×360 tam sayı ölçek + letterbox ile kalır
-- `STRATA_THREADS=1` (veya N): simülasyon thread sayısı; varsayılan `available_parallelism`. Küçük faz (<256 blok) üretimde seri kalır.
+| Girdi | İş |
+|---|---|
+| `1`–`9`, `0`, `-` | Kum, taş, su, yağ, asit, duman, odun, ateş, lav, buhar, buz |
+| `E` | Silgi |
+| Sol tık | Seçili materyali dök (dolu hücreye yalnız silgi, asit, ateş ve lav yazar) |
+| Sağ tık / orta tık, Shift+sol | Taş / silgi |
+| Fare tekerleği, `[` `]` | Fırça boyutu (1–16 px) |
+| `Boşluk`, `.` | Duraklat, tek adım |
+| `F1`–`F4` | Sahneler: boş kutu, göl, orman yangını, volkan |
+| `F5`, `R` | Eski geniş test sahnesi, sahneyi yenile |
+| WASD / ok tuşları | Kamera (300 px/sn) |
+
+![Masaüstü oyun: solda volkan sahnesi (F4), sağda orman yangını (F3) ateşle tutuşturulmuş](docs/oyun.png)
+
+Pencere başlığında sahne, materyal, fırça, FPS, faz süreleri, uyanık chunk sayısı ve tick başına gezilen blok görünür. Pencereyi boyutlandırınca dünya 640×360 tam sayı ölçek + letterbox ile kalır. `STRATA_THREADS=1` (veya N): simülasyon thread sayısı; varsayılan `available_parallelism`. Küçük faz (<256 blok) üretimde seri kalır.
 
 Pencere açmadan, motoru kayda almak için (yukarıdaki GIF böyle üretildi):
 
 ```bash
 cargo run --release -p sand_sim --example kayit -- kareler
-ffmpeg -framerate 30 -i kareler/%04d.ppm -vf "split[a][b];[a]palettegen=max_colors=64:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle" strata.gif
+ffmpeg -framerate 30 -i kareler/%04d.ppm -vf "split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];[b][p]paletteuse=dither=none:diff_mode=rectangle" strata.gif
 ```
 
 ## Kullan
@@ -75,8 +106,10 @@ Tam örnek: [`crates/sand_sim/examples/kayit.rs`](crates/sand_sim/examples/kayit
 
 ## Bilinen sınırlar
 
-- Sıvı her tick en fazla 1 hücre yana kayar (Margolus bloklarında çok hücreli sıçrama yok; bkz. `crates/sand_sim/src/rules.rs`). Küçük havuzlar birkaç saniyede düzleşir, ama geniş bir su kütlesinin düzleşmesi onlarca saniye sürebilir.
+- Isı alanı yok: ateş ve lav yalnız dokunduğu hücreyle tepkimeye girer (anayasa M4'teki kaba ısı alanı sonraki iş).
+- Akış turları yalnız sıvıya uygulanır; düşen bir su sütunu da destekli sayıldığı için düşerken biraz yana saçılır.
 - `sand_body` (piksel ↔ katı cisim köprüsü) henüz iskelet.
+- Tarayıcı sürümü tek thread'de çalışır.
 
 ## Geliştirme
 
@@ -122,6 +155,17 @@ Faz-içi rayon (`tick_*_threads`, açık `par_iter`, eşik yok):
 | 8 | ~165 µs | ~170 µs | |
 
 60 Hz bütçesi 16.6 ms; yerleşmiş dünya / göl tick'i ihmal edilebilir.
+
+Sıvı v2 sonrası (aynı bench'ler, x86 bulut makinesi, tek thread; önce → sonra): `tick_half_chunk_falling_sand` ~60 → ~61 µs, `tick_one_active_chunk` ~67 → ~68 µs, `tick_water_basin_settling` ~89 → ~170 µs (sıvı akış turları). `tick_settled_*` ölçümleri criterion'ın her yinelemede dünyayı bellekten silme süresini de içeriyor; uyuyan dünyada `step`'in kendisi ~40 ns.
+
+## Sıvı v2
+
+Eskiden 240 px'lik bir havuzda yığılmış su (baraj yıkılması) ~2700 tick'te bile düzleşmiyor, eğik yüzeyle uyuyup donuyordu. Şimdi 320 tick'te (5,3 sn) düzleşip uyuyor (`dam_break_flattens_before_sleeping`).
+
+- **Momentum:** yan ya da çapraz hareket eden sıvı yönünü hücrenin bayrak bitlerinde taşır (`FLAG_DIR_SET`, `FLAG_DIR_RIGHT`); iki yan açıkken yazı-tura yerine bu yöne devam eder.
+- **Akış turları:** ana 4 fazdan sonra yalnız sıvının yana kaydığı 3 ek tur (`LIQUID_FLOW_PASSES`), aynı donmuş dünya + `(y,x)` sıralı yazım düzeniyle; 1≡N korunur.
+- **Sürtünme:** her yatay kaymada 1/48 olasılıkla yön düşer; yönsüz ve iki yanı açık tek hücre durur. Düz gölün üstünde gidip gelen fazla hücreler komşu chunk'ları dikişten sonsuza dek uyandırmaz.
+- **Göl uykusu:** yatay akış sürerken uyku eşiği 4 değil 160 tick (`LIQUID_SETTLE_TICKS`); taşıma yarıda donmaz.
 
 ## Dilim 2.1 — stabilizasyon
 

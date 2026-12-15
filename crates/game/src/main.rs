@@ -1,5 +1,6 @@
 //! M1 penceresi: 640×360 render target, çoklu-chunk dünya, kamera, dirty upload.
 
+use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::{
     asset::RenderAssetUsages,
     camera::{visibility::RenderLayers, RenderTarget, ScalingMode},
@@ -10,16 +11,19 @@ use bevy::{
     window::{PrimaryWindow, WindowResolution},
 };
 use sand_core::{
-    ChunkUploadKind, MaterialId, PixelWorld, ACID, CHUNK_SIZE, EMPTY, OIL, SAND, SMOKE, STONE,
-    WATER, WORLD_CHUNKS_X, WORLD_CHUNKS_Y, WORLD_HEIGHT, WORLD_WIDTH,
+    is_reactant, ChunkUploadKind, MaterialId, PixelWorld, ALL_MATERIALS, CHUNK_SIZE, EMPTY,
+    MATERIALS, SAND, STONE, WORLD_CHUNKS_X, WORLD_CHUNKS_Y, WORLD_HEIGHT, WORLD_WIDTH,
 };
-use sand_sim::advance_timestep;
+use sand_sim::{advance_timestep, scenes};
 use std::hint::black_box;
 use std::time::Instant;
 
 const VIRTUAL_WIDTH: u32 = 640;
 const VIRTUAL_HEIGHT: u32 = 360;
 const PAINT_RADIUS: i32 = 4;
+const BRUSH_MAX: i32 = 16;
+/// Eski M1 test sahnesinin tohumu (F5).
+const TEST_SCENE_SEED: u64 = 0x5A10;
 const CAMERA_SPEED: f32 = 300.0;
 
 const WORLD_LAYER: RenderLayers = RenderLayers::layer(0);
@@ -40,9 +44,15 @@ fn main() {
                 }),
         )
         .add_plugins(FrameTimeDiagnosticsPlugin::default())
-        .insert_resource(SimWorld(PixelWorld::test_scene(0x5A10)))
+        .insert_resource(SimWorld(PixelWorld::test_scene(TEST_SCENE_SEED)))
         .insert_resource(SimClock { acc: 0.0 })
         .insert_resource(SelectedMaterial(SAND))
+        .insert_resource(Sandbox {
+            brush: PAINT_RADIUS,
+            paused: false,
+            scene: None,
+            step_once: false,
+        })
         .insert_resource(WorldCameraState::default())
         .insert_resource(ChunkTextures::default())
         .insert_resource(FramePhaseTimings::default())
@@ -52,6 +62,7 @@ fn main() {
             (
                 camera_move,
                 select_material,
+                sandbox_controls,
                 tick_sim,
                 paint_input,
                 upload_dirty_chunks,
@@ -80,23 +91,32 @@ struct FramePhaseTimings {
 #[derive(Resource, Clone, Copy)]
 struct SelectedMaterial(MaterialId);
 
-fn material_name(id: MaterialId) -> &'static str {
-    if id == SAND {
-        "Sand"
-    } else if id == STONE {
-        "Stone"
-    } else if id == WATER {
-        "Water"
-    } else if id == OIL {
-        "Oil"
-    } else if id == ACID {
-        "Acid"
-    } else if id == SMOKE {
-        "Smoke"
-    } else {
-        "?"
-    }
+/// Deney ortamı durumu: fırça, duraklatma, yüklü sahne.
+#[derive(Resource)]
+struct Sandbox {
+    brush: i32,
+    paused: bool,
+    /// `None` = M1 test sahnesi (F5), `Some(i)` = `scenes::SCENES[i]`.
+    scene: Option<usize>,
+    /// Duraklatılmışken bir sonraki karede tek tick.
+    step_once: bool,
 }
+
+/// Materyal tuşları: 1..9, 0, - → `ALL_MATERIALS` sırası; E silgi.
+const MATERIAL_KEYS: [KeyCode; 11] = [
+    KeyCode::Digit1,
+    KeyCode::Digit2,
+    KeyCode::Digit3,
+    KeyCode::Digit4,
+    KeyCode::Digit5,
+    KeyCode::Digit6,
+    KeyCode::Digit7,
+    KeyCode::Digit8,
+    KeyCode::Digit9,
+    KeyCode::Digit0,
+    KeyCode::Minus,
+];
+const SCENE_KEYS: [KeyCode; 4] = [KeyCode::F1, KeyCode::F2, KeyCode::F3, KeyCode::F4];
 
 /// Dünya koordinatında kamera merkezi. Kesir kısım upsample ofseti.
 #[derive(Resource)]
@@ -292,23 +312,73 @@ fn camera_move(
 }
 
 fn select_material(keys: Res<ButtonInput<KeyCode>>, mut selected: ResMut<SelectedMaterial>) {
-    if keys.just_pressed(KeyCode::Digit1) {
-        selected.0 = SAND;
+    for (key, id) in MATERIAL_KEYS.iter().zip(ALL_MATERIALS) {
+        if keys.just_pressed(*key) {
+            selected.0 = id;
+        }
     }
-    if keys.just_pressed(KeyCode::Digit2) {
-        selected.0 = STONE;
+    if keys.just_pressed(KeyCode::KeyE) {
+        selected.0 = EMPTY;
     }
-    if keys.just_pressed(KeyCode::Digit3) {
-        selected.0 = WATER;
+}
+
+/// Boşluk duraklat, `.` tek adım, `[`/`]`/tekerlek fırça, F1–F4 sahne, F5 test sahnesi, R yenile.
+#[allow(clippy::too_many_arguments)]
+fn sandbox_controls(
+    keys: Res<ButtonInput<KeyCode>>,
+    scroll: Res<AccumulatedMouseScroll>,
+    mut sb: ResMut<Sandbox>,
+    mut world: ResMut<SimWorld>,
+    mut clock: ResMut<SimClock>,
+    mut cam: ResMut<WorldCameraState>,
+    mut chunk_textures: ResMut<ChunkTextures>,
+) {
+    if keys.just_pressed(KeyCode::Space) {
+        sb.paused = !sb.paused;
     }
-    if keys.just_pressed(KeyCode::Digit4) {
-        selected.0 = OIL;
+    if keys.just_pressed(KeyCode::Period) {
+        sb.paused = true;
+        sb.step_once = true;
     }
-    if keys.just_pressed(KeyCode::Digit5) {
-        selected.0 = ACID;
+    let mut brush = sb.brush;
+    if keys.just_pressed(KeyCode::BracketLeft) {
+        brush -= 1;
     }
-    if keys.just_pressed(KeyCode::Digit6) {
-        selected.0 = SMOKE;
+    if keys.just_pressed(KeyCode::BracketRight) {
+        brush += 1;
+    }
+    if scroll.delta.y > 0.0 {
+        brush += 1;
+    } else if scroll.delta.y < 0.0 {
+        brush -= 1;
+    }
+    sb.brush = brush.clamp(1, BRUSH_MAX);
+
+    let mut load: Option<Option<usize>> = None;
+    for (i, key) in SCENE_KEYS.iter().enumerate() {
+        if keys.just_pressed(*key) {
+            load = Some(Some(i));
+        }
+    }
+    if keys.just_pressed(KeyCode::F5) {
+        load = Some(None);
+    }
+    if keys.just_pressed(KeyCode::KeyR) {
+        load = Some(sb.scene);
+    }
+    if let Some(scene) = load {
+        world.0 = match scene {
+            Some(i) => scenes::build(i, 7),
+            None => PixelWorld::test_scene(TEST_SCENE_SEED),
+        };
+        sb.scene = scene;
+        clock.acc = 0.0;
+        // Yeni dünya: görünür chunk'lar bir sonraki yüklemede tam blit (S1.1 giriş yolu).
+        chunk_textures.was_visible.fill(false);
+        cam.position = match scene {
+            Some(_) => Vec2::new(scenes::VIEW_W as f32 * 0.5, scenes::VIEW_H as f32 * 0.5),
+            None => WorldCameraState::default().position,
+        };
     }
 }
 
@@ -317,9 +387,18 @@ fn tick_sim(
     mut clock: ResMut<SimClock>,
     mut world: ResMut<SimWorld>,
     mut timings: ResMut<FramePhaseTimings>,
+    mut sb: ResMut<Sandbox>,
 ) {
     let t0 = Instant::now();
-    advance_timestep(&mut clock.acc, time.delta_secs_f64(), &mut world.0, |_| {});
+    if sb.paused {
+        clock.acc = 0.0;
+        if sb.step_once {
+            sb.step_once = false;
+            sand_sim::step(&mut world.0);
+        }
+    } else {
+        advance_timestep(&mut clock.acc, time.delta_secs_f64(), &mut world.0, |_| {});
+    }
     black_box(&world.0);
     timings.sim_ms = t0.elapsed().as_secs_f64() * 1000.0;
 }
@@ -330,6 +409,7 @@ fn paint_input(
     window: Single<&Window, With<PrimaryWindow>>,
     cam_state: Res<WorldCameraState>,
     selected: Res<SelectedMaterial>,
+    sb: Res<Sandbox>,
     mut world: ResMut<SimWorld>,
 ) {
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -366,7 +446,21 @@ fn paint_input(
     } else {
         selected.0
     };
-    world.0.paint_disk(wx, wy, PAINT_RADIUS, material);
+    // Dolu hücreye yalnız silgi ve tepkenler (asit/ateş/lav) yazar: su dökerken duvar silinmez.
+    let r = sb.brush;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy > r * r {
+                continue;
+            }
+            let (x, y) = (wx + dx, wy + dy);
+            let here = world.0.material(x, y);
+            if (material.is_empty() || here.is_empty() || is_reactant(material)) && here != material
+            {
+                world.0.paint_disk(x, y, 0, material);
+            }
+        }
+    }
 }
 
 fn visible_chunk_range(cam: &WorldCameraState) -> (usize, usize, usize, usize) {
@@ -471,6 +565,7 @@ fn update_title(
     mut window: Single<&mut Window, With<PrimaryWindow>>,
     world: Res<SimWorld>,
     selected: Res<SelectedMaterial>,
+    sb: Res<Sandbox>,
     timings: Res<FramePhaseTimings>,
     mut avg: Local<TitleAvg>,
 ) {
@@ -520,8 +615,15 @@ fn update_title(
     let awake = world.0.awake_chunk_count();
     let total = WORLD_CHUNKS_X * WORLD_CHUNKS_Y;
     let visited = world.0.last_cells_visited;
-    let mat = material_name(selected.0);
+    let mat = if selected.0.is_empty() {
+        "Silgi"
+    } else {
+        MATERIALS.name(selected.0)
+    };
+    let brush = sb.brush;
+    let scene = sb.scene.map_or("test sahnesi", |i| scenes::SCENES[i].0);
+    let state = if sb.paused { "DURAKLATILDI | " } else { "" };
     window.title = format!(
-        "strata — {fps:.0} fps | sim: {sim:.2} ms | upload: {upload:.2} ms | render/diğer: {other:.2} ms | {mat} | {awake}/{total} awake | {visited} cells/tick"
+        "strata — {state}{scene} | {mat} ({brush} px) | {fps:.0} fps | sim: {sim:.2} ms | upload: {upload:.2} ms | render/diğer: {other:.2} ms | {awake}/{total} awake | {visited} cells/tick"
     );
 }

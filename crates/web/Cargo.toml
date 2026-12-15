@@ -1,0 +1,13 @@
+[package]
+name = "web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tarayıcı sandbox'ı: motoru WebAssembly'ye açan C ABI (wasm-bindgen yok)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sand_core = { workspace = true }
+sand_sim = { workspace = true }

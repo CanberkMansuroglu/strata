@@ -17,11 +17,25 @@ pub const WATER: MaterialId = MaterialId(3);
 pub const OIL: MaterialId = MaterialId(4);
 pub const ACID: MaterialId = MaterialId(5);
 pub const SMOKE: MaterialId = MaterialId(6);
+pub const WOOD: MaterialId = MaterialId(7);
+pub const FIRE: MaterialId = MaterialId(8);
+pub const LAVA: MaterialId = MaterialId(9);
+pub const STEAM: MaterialId = MaterialId(10);
+pub const ICE: MaterialId = MaterialId(11);
+
+/// Boş dışındaki bütün materyaller, palet/test sırası.
+pub const ALL_MATERIALS: [MaterialId; 11] = [
+    SAND, STONE, WATER, OIL, ACID, SMOKE, WOOD, FIRE, LAVA, STEAM, ICE,
+];
 
 /// KARAR (gaz lifetime): hücreye yeni bayt eklemiyoruz. Smoke `color_var`
 /// kalan tick sayısıdır (0 yazımı = tam ömür, `Chunk::set_cell` doldurur).
 /// Render gazda bu baytı solma olarak okur; doku hash'i değil.
 pub const SMOKE_LIFETIME: u8 = 200;
+/// Ateş kısa yaşar: odunun üstünde titreyen alev, ölünce çoğu duman olur.
+pub const FIRE_LIFETIME: u8 = 36;
+/// Buhar yükselir; ömrü bitince bir kısmı yoğuşup su olarak geri yağar.
+pub const STEAM_LIFETIME: u8 = 150;
 
 impl MaterialId {
     #[inline]
@@ -53,6 +67,16 @@ pub struct MaterialDef {
     pub hardness: u8,
     /// Yatay yayılma isteği; 0 = yok, 255 ≈ her fırsatta kay.
     pub dispersion: u8,
+    /// Gaz ömrü (tick); gaz dışında 0. `color_var` kalan ömrü taşır.
+    pub lifetime: u8,
+    /// Gaz ömrü bitince `death_p`/256 olasılıkla bu materyale döner, yoksa boşalır.
+    pub death: MaterialId,
+    pub death_p: u8,
+    /// Gazın tick başına yükselme isteği (255 = her tick). Ateş yanan şeyin
+    /// üstünde oyalansın diye düşük.
+    pub rise: u8,
+    /// Arayüzde görünen ad.
+    pub name: &'static str,
 }
 
 /// 256 yuvalı tablo — veri dosyası yüklemesi için yer.
@@ -72,6 +96,11 @@ impl MaterialTable {
             density: 0,
             hardness: 0,
             dispersion: 0,
+            lifetime: 0,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Silgi",
         });
         defs[SAND.0 as usize] = Some(MaterialDef {
             id: SAND,
@@ -81,6 +110,11 @@ impl MaterialTable {
             density: 50,
             hardness: 20,
             dispersion: 0,
+            lifetime: 0,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Kum",
         });
         defs[STONE.0 as usize] = Some(MaterialDef {
             id: STONE,
@@ -90,6 +124,11 @@ impl MaterialTable {
             density: 80,
             hardness: 200,
             dispersion: 0,
+            lifetime: 0,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Taş",
         });
         defs[WATER.0 as usize] = Some(MaterialDef {
             id: WATER,
@@ -99,6 +138,11 @@ impl MaterialTable {
             density: 40,
             hardness: 0,
             dispersion: 255,
+            lifetime: 0,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Su",
         });
         defs[OIL.0 as usize] = Some(MaterialDef {
             id: OIL,
@@ -108,6 +152,11 @@ impl MaterialTable {
             density: 24,
             hardness: 0,
             dispersion: 160,
+            lifetime: 0,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Yağ",
         });
         defs[ACID.0 as usize] = Some(MaterialDef {
             id: ACID,
@@ -117,6 +166,11 @@ impl MaterialTable {
             density: 40,
             hardness: 0,
             dispersion: 230,
+            lifetime: 0,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Asit",
         });
         defs[SMOKE.0 as usize] = Some(MaterialDef {
             id: SMOKE,
@@ -126,6 +180,81 @@ impl MaterialTable {
             density: 8,
             hardness: 0,
             dispersion: 200,
+            lifetime: SMOKE_LIFETIME,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Duman",
+        });
+        defs[WOOD.0 as usize] = Some(MaterialDef {
+            id: WOOD,
+            category: MaterialCategory::Solid,
+            base_color: [120, 78, 44],
+            color_amp: 14,
+            density: 70,
+            hardness: 60,
+            dispersion: 0,
+            lifetime: 0,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Odun",
+        });
+        defs[FIRE.0 as usize] = Some(MaterialDef {
+            id: FIRE,
+            category: MaterialCategory::Gas,
+            base_color: [255, 150, 40],
+            color_amp: 30,
+            density: 4,
+            hardness: 0,
+            dispersion: 140,
+            lifetime: FIRE_LIFETIME,
+            death: SMOKE,
+            death_p: 140,
+            rise: 40,
+            name: "Ateş",
+        });
+        defs[LAVA.0 as usize] = Some(MaterialDef {
+            id: LAVA,
+            category: MaterialCategory::Liquid,
+            base_color: [230, 86, 24],
+            color_amp: 28,
+            density: 60,
+            hardness: 0,
+            dispersion: 40,
+            lifetime: 0,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Lav",
+        });
+        defs[STEAM.0 as usize] = Some(MaterialDef {
+            id: STEAM,
+            category: MaterialCategory::Gas,
+            base_color: [214, 226, 236],
+            color_amp: 10,
+            density: 6,
+            hardness: 0,
+            dispersion: 220,
+            lifetime: STEAM_LIFETIME,
+            death: WATER,
+            death_p: 90,
+            rise: 255,
+            name: "Buhar",
+        });
+        defs[ICE.0 as usize] = Some(MaterialDef {
+            id: ICE,
+            category: MaterialCategory::Solid,
+            base_color: [168, 214, 240],
+            color_amp: 10,
+            density: 35,
+            hardness: 40,
+            dispersion: 0,
+            lifetime: 0,
+            death: EMPTY,
+            death_p: 0,
+            rise: 255,
+            name: "Buz",
         });
         Self { defs }
     }
@@ -150,6 +279,22 @@ impl MaterialTable {
     #[inline]
     pub fn dispersion(&self, id: MaterialId) -> u8 {
         self.get(id).dispersion
+    }
+
+    /// Gaz ömrü; gaz değilse 0.
+    #[inline]
+    pub fn lifetime(&self, id: MaterialId) -> u8 {
+        self.get(id).lifetime
+    }
+
+    #[inline]
+    pub fn rise(&self, id: MaterialId) -> u8 {
+        self.get(id).rise
+    }
+
+    #[inline]
+    pub fn name(&self, id: MaterialId) -> &'static str {
+        self.get(id).name
     }
 
     #[inline]
@@ -223,5 +368,29 @@ mod tests {
         assert!(MATERIALS.dispersion(WATER) > MATERIALS.dispersion(OIL));
         assert!(MATERIALS.needs_sim(WATER));
         assert!(!MATERIALS.needs_sim(STONE));
+    }
+
+    #[test]
+    fn new_materials_are_consistent() {
+        assert_eq!((WOOD.0, FIRE.0, LAVA.0, STEAM.0, ICE.0), (7, 8, 9, 10, 11));
+        for id in ALL_MATERIALS {
+            let gas = MATERIALS.is_gas(id);
+            assert_eq!(
+                gas,
+                MATERIALS.lifetime(id) > 0,
+                "{}: ömür yalnız gazda",
+                MATERIALS.name(id)
+            );
+            assert!(!MATERIALS.name(id).is_empty());
+        }
+        assert!(
+            MATERIALS.density(LAVA) > MATERIALS.density(WATER),
+            "lav suyun altına batar"
+        );
+        assert!(
+            MATERIALS.dispersion(LAVA) < MATERIALS.dispersion(OIL),
+            "lav ağır akar"
+        );
+        assert!(MATERIALS.is_solid(WOOD) && MATERIALS.is_solid(ICE));
     }
 }

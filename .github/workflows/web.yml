@@ -1,0 +1,30 @@
+# Tarayıcı sandbox'ını GitHub Pages'e yayınlar (Settings → Pages → Source: GitHub Actions).
+name: web
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  yayinla:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.dagit.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo test --release -p sand_core -p sand_sim -p web
+      - run: tools/web.sh
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: out/web
+      - id: dagit
+        uses: actions/deploy-pages@v4

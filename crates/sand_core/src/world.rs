@@ -1,6 +1,6 @@
 //! Sabit 16×8 chunk ızgarası (2048×1024 px). Dünya-piksel koordinatı tek gerçek adres.
 
-use crate::chunk::{smoke_paint_lifetime, Cell, Chunk, CHUNK_SIZE};
+use crate::chunk::{gas_paint_lifetime, Cell, Chunk, CHUNK_SIZE};
 use crate::material::{MaterialCategory, MaterialId, MATERIALS, STONE};
 use crate::rng::positional_rand;
 
@@ -16,6 +16,15 @@ pub const CHUNK_SHIFT: u32 = CHUNK_SIZE.trailing_zeros();
 
 /// Ardışık tick yazması olmayan chunk bu kadar tick sonra uyur.
 pub const SLEEP_AFTER_TICKS: u8 = 4;
+
+/// Bu tick yatay sıvı akışı (ilerlemesiz yazım) olan chunk'ın uyku eşiği.
+///
+/// KARAR (göl uykusu v2): eskiden yalnız-yatay akış 4 tick'te uyutuyordu;
+/// hafif eğimli göl, taşıma yatayla sürerken donup eğik kalıyordu (baraj
+/// yıkılması testi: fark 5 px'te uyku). Akış sürüyorsa uyku için bu kadar
+/// ilerlemesiz tick gerekir. Momentumlu sıvı chunk'ı ≤128 tick'te geçer;
+/// düz gölde kalan tek tük yüzey hücresi gidip gelse de göl yine uyur.
+pub const LIQUID_SETTLE_TICKS: u8 = 160;
 
 /// Sınır şeridine yazımda komşu uyandırma genişliği (px).
 pub const BORDER_WAKE_PX: usize = 2;
@@ -109,6 +118,11 @@ pub struct ChunkMeta {
     pub awake: bool,
     /// Tick başında sıfırlanır; `end_tick` idle sayacı. Quiesce yalanlamaz.
     pub wrote_this_tick: bool,
+    /// Bu tick ilerlemesiz (yatay sıvı) yazım oldu mu.
+    pub sloshed_this_tick: bool,
+    /// Son yatay sıvı akışından bu yana geçen tick (doygun). `SLEEP_AFTER_TICKS`'ten
+    /// küçükse akış sürüyor sayılır ve uyku eşiği `LIQUID_SETTLE_TICKS` olur.
+    pub slosh_quiet: u8,
     /// Her yazımda artar — GPU upload önbelleği için (dirty rect sınırları aynı kalabilir).
     pub dirty_gen: u32,
     /// Bu chunk'taki sıvı hücresi. 0 ise reaksiyon / dikiş genişlemesi atlanır.
@@ -251,6 +265,7 @@ impl PixelWorld {
             let m = &mut self.meta[idx];
             m.awake = true;
             m.sleep_ticks = 0;
+            m.slosh_quiet = u8::MAX;
         }
         self.register_awake(idx);
     }
@@ -287,6 +302,8 @@ impl PixelWorld {
             let m = &mut self.meta[idx];
             if progress {
                 m.wrote_this_tick = true;
+            } else {
+                m.sloshed_this_tick = true;
             }
             m.dirty_gen = m.dirty_gen.wrapping_add(1);
             m.dirty.include(lx as u8, ly as u8);
@@ -455,6 +472,7 @@ impl PixelWorld {
         for &idx in &self.awake_list {
             let idx = idx as usize;
             self.meta[idx].wrote_this_tick = false;
+            self.meta[idx].sloshed_this_tick = false;
             if self.meta[idx].dirty.valid {
                 let d = self.meta[idx].dirty;
                 self.chunks[idx].clear_moved_flags_rect(
@@ -477,13 +495,23 @@ impl PixelWorld {
         let mut n = 0usize;
         for i in 0..self.awake_list.len() {
             let idx = self.awake_list[i] as usize;
+            self.meta[idx].slosh_quiet = if self.meta[idx].sloshed_this_tick {
+                0
+            } else {
+                self.meta[idx].slosh_quiet.saturating_add(1)
+            };
             if self.meta[idx].wrote_this_tick {
                 self.meta[idx].sleep_ticks = 0;
                 self.awake_list[n] = self.awake_list[i];
                 n += 1;
             } else if self.meta[idx].awake {
                 self.meta[idx].sleep_ticks = self.meta[idx].sleep_ticks.saturating_add(1);
-                if self.meta[idx].sleep_ticks >= SLEEP_AFTER_TICKS {
+                let threshold = if self.meta[idx].slosh_quiet < SLEEP_AFTER_TICKS {
+                    LIQUID_SETTLE_TICKS
+                } else {
+                    SLEEP_AFTER_TICKS
+                };
+                if self.meta[idx].sleep_ticks >= threshold {
                     if let Some((lx, ly)) = self.first_hanging_in_chunk(idx) {
                         self.meta[idx].sleep_ticks = 0;
                         self.meta[idx].dirty.include(lx, ly);
@@ -546,7 +574,7 @@ impl PixelWorld {
                 let color_var = if material.is_empty() {
                     0
                 } else if MATERIALS.category(material) == MaterialCategory::Gas {
-                    smoke_paint_lifetime(self.seed, x, y, self.tick)
+                    gas_paint_lifetime(material, self.seed, x, y, self.tick)
                 } else {
                     positional_rand(self.seed, x, y, self.tick) as u8
                 };

@@ -1,6 +1,6 @@
 //! Tek 128×128 chunk: SoA hücre dizileri + `occupied` bitplane.
 
-use crate::material::{MaterialCategory, MaterialId, EMPTY, MATERIALS, SMOKE_LIFETIME};
+use crate::material::{MaterialCategory, MaterialId, EMPTY, MATERIALS};
 use crate::rng::positional_rand;
 
 pub const CHUNK_SIZE: usize = 128;
@@ -15,6 +15,16 @@ pub const WORDS_PER_ROW: usize = CHUNK_SIZE / 64;
 /// Unutulacak üçüncü yol yok. 4 Margolus fazı × bit = 1 hücre/tick.
 /// Bit 1 provenance için rezerve (dünya-üretimi §7.3); yazılmaz.
 pub const FLAG_MOVED: u8 = 1 << 0;
+
+/// Bit 2: sıvının akış yönü kayıtlı. Bit 3: yön sağ (0 = sol).
+///
+/// KARAR (sıvı momentumu, anayasa §4.6): yan/çapraz hareket eden sıvı yönünü
+/// hücrede taşır; iki yan da açıkken yazı-tura yerine bu yöne devam eder,
+/// duvara çarpınca ters yöne döner. Rastgele yürüyüş (difüzyon, süre ~ L²)
+/// yerine balistik taşıma (süre ~ L). Yalnız hareketle yazılır: yerinde yön
+/// değiştirme yazımı yok, göl uykusu bozulmaz. Latch değildir, temizlenmez.
+pub const FLAG_DIR_SET: u8 = 1 << 2;
+pub const FLAG_DIR_RIGHT: u8 = 1 << 3;
 
 /// Bir hücrenin SoA'dan okunan kopyası.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -39,6 +49,21 @@ impl Cell {
     #[inline]
     pub fn with_moved(mut self) -> Self {
         self.flags |= FLAG_MOVED;
+        self
+    }
+
+    /// Kayıtlı akış yönü: `Some(true)` sağ, `Some(false)` sol, `None` yok.
+    #[inline]
+    pub fn flow_dir(self) -> Option<bool> {
+        (self.flags & FLAG_DIR_SET != 0).then_some(self.flags & FLAG_DIR_RIGHT != 0)
+    }
+
+    #[inline]
+    pub fn with_flow_dir(mut self, right: bool) -> Self {
+        self.flags = (self.flags & !FLAG_DIR_RIGHT) | FLAG_DIR_SET;
+        if right {
+            self.flags |= FLAG_DIR_RIGHT;
+        }
         self
     }
 }
@@ -107,9 +132,10 @@ impl Chunk {
 
     #[inline]
     pub fn set_cell(&mut self, x: usize, y: usize, mut cell: Cell) {
-        // KARAR: gaz color_var=0 "uninitialized" → tam ömür. Yaşlanma 1'e inince Empty yazılır.
+        // KARAR: gaz color_var=0 "uninitialized" → tam ömür (materyalin kendi ömrü).
+        // Yaşlanma 1'e inince ölüm ürünü ya da Empty yazılır.
         if MATERIALS.category(cell.material) == MaterialCategory::Gas && cell.color_var == 0 {
-            cell.color_var = SMOKE_LIFETIME;
+            cell.color_var = MATERIALS.lifetime(cell.material);
         }
         let i = Self::index(x, y);
         self.materials[i] = cell.material;
@@ -286,7 +312,7 @@ impl Chunk {
                 let color_var = if material.is_empty() {
                     0
                 } else if MATERIALS.category(material) == MaterialCategory::Gas {
-                    smoke_paint_lifetime(seed, x, y, frame)
+                    gas_paint_lifetime(material, seed, x, y, frame)
                 } else {
                     positional_rand(seed, x, y, frame) as u8
                 };
@@ -373,9 +399,12 @@ impl Chunk {
 }
 
 /// KARAR: gaz ömrüne küçük konumsal jitter — aynı anda sönme yok; 0 yazılmaz (set_cell doldurur).
-pub fn smoke_paint_lifetime(seed: u64, x: i32, y: i32, frame: u32) -> u8 {
-    let jitter = (positional_rand(seed, x, y, frame) % 32) as u8;
-    SMOKE_LIFETIME.saturating_sub(jitter).max(1)
+/// Jitter ömrün 32/200'ü (duman 200 → 0..31, eski davranışla bit-bit aynı).
+pub fn gas_paint_lifetime(material: MaterialId, seed: u64, x: i32, y: i32, frame: u32) -> u8 {
+    let life = MATERIALS.lifetime(material).max(1);
+    let span = (u64::from(life) * 32 / 200).max(1);
+    let jitter = (positional_rand(seed, x, y, frame) % span) as u8;
+    life.saturating_sub(jitter).max(1)
 }
 
 #[cfg(test)]
