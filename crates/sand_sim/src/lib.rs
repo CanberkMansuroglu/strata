@@ -10,7 +10,7 @@ mod rules;
 use crate::rules::{age_gases, apply_block_delta, apply_reactions, update_block, BlockDelta};
 use rayon::prelude::*;
 use sand_core::{
-    positional_rand, DirtyRect, PixelWorld, BORDER_WAKE_PX, CHUNK_SIZE, MATERIALS, WORLD_CHUNKS_X,
+    positional_rand, DirtyRect, PixelWorld, BORDER_WAKE_PX, CHUNK_SIZE, WORLD_CHUNKS_X,
     WORLD_CHUNKS_Y,
 };
 
@@ -145,12 +145,7 @@ pub fn with_thread_count<R: Send>(n: usize, f: impl FnOnce() -> R + Send) -> R {
 
 /// Bir simülasyon tick'i: 4 Margolus fazı, hücre başına en fazla bir hareket.
 pub fn step(world: &mut PixelWorld) {
-    step_inner(
-        world,
-        VisitOrder::Spatial,
-        configured_thread_count(),
-        true,
-    );
+    step_inner(world, VisitOrder::Spatial, configured_thread_count(), true);
 }
 
 /// `step` ile aynı fizik; blok/yazma sırası `order` (S2 kanıtı, S4 prova).
@@ -606,7 +601,7 @@ fn assert_sleep_invariants(world: &PixelWorld) {
                     continue;
                 }
                 for lx in 0..CHUNK_SIZE {
-                    if !MATERIALS.falls_down(chunk.material(lx, ly)) {
+                    if !sand_core::MATERIALS.falls_down(chunk.material(lx, ly)) {
                         continue;
                     }
                     let wx = (cx * CHUNK_SIZE + lx) as i32;
